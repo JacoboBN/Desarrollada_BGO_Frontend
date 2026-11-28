@@ -4390,7 +4390,7 @@ function renderQueue() {
   }
 
   queueList.innerHTML = '';
-  Array.from(uploadQueue.entries()).forEach(([id, item]) => {
+  Array.from(uploadQueue.entries()).reverse().forEach(([id, item]) => {
     const steps = Array.isArray(item.steps) && item.steps.length > 0
       ? item.steps
       : DEFAULT_QUEUE_STEPS;
