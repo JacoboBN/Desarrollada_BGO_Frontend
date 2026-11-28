@@ -1381,6 +1381,13 @@ async function analyzeFileWithBackendIA(filePath, mimeType = '', originalName = 
     if (saved?.analysisResult?.success) return saved.analysisResult.raw;
     if (saved?.jobId) {
       activeJobsByQueueId.set(queueId, { jobId: saved.jobId });
+      if (saved.resumeJob) {
+        // The retry itself can lose its reply. Poll first: never rewind a job
+        // that already resumed, completed, or requires manual review.
+        const {data:job}=await axios.get(`${BACKEND_URL}/job/${saved.jobId}`, {params:{sessionId},timeout:DEFAULT_TIMEOUT_MS});
+        if (job.status==='error' && /^DOCUMENT_(AUTH_REQUIRED|SOURCE_PENDING):/.test(job.error)) await postReservedJSON(`/job/${saved.jobId}/retry`, {}, scope);
+        analysisProgress.save(scope,queueId,{resumeJob:false});
+      }
       return await pollJobResult(saved.jobId, { sessionId, queueId, scope });
     }
     const p = postProcess || {};
@@ -1391,7 +1398,10 @@ async function analyzeFileWithBackendIA(filePath, mimeType = '', originalName = 
       facturaSourceDriveToFolderId:p.facturaSourceDriveToFolderId, albaranTxtFolderId:p.albaranTxtFolderId,
       albaranSourceDriveToFolderId:p.albaranSourceDriveToFolderId};
     const fileEndpoint = getAnalyzeEndpoint(docType);
-    const directResponse = await require('./lib/submitDocument')({url:fileEndpoint,fields,filePath,mimeType,originalName,queueId});
+    const directResponse = p.reservedDrive
+      ? await postReservedJSON('/analyze/document/auto/reserved', { ...fields, driveId:p.sourceDriveFileId, targetFolderId:p.sourceDriveFromFolderId, queueId }, scope)
+      : await require('./lib/submitDocument')({url:fileEndpoint,fields,filePath,mimeType,originalName,queueId});
+    if (p.reservedDrive && !directResponse?.data?.job_id) throw new Error('No se confirmó el job; se conserva el ID de Drive');
 
     // Flujo asíncrono (nuevo): el backend devuelve { job_id } inmediatamente
     if (directResponse?.data?.job_id) {
@@ -1568,7 +1578,9 @@ async function postWithRetry(url, data, options = {}) {
         && !options[refreshedKey]
       ) {
         try {
-          await refreshSessionTokens('primary');
+          const next = await refreshSessionTokens('primary');
+          if (!next?.sessionId || typeof data?.append === 'function') throw new Error('Reanudar con credenciales vigentes y un cuerpo nuevo');
+          if (data?.sessionId) data = { ...data, sessionId: next.sessionId };
           options[refreshedKey] = true;
           continue;
         } catch (refreshError) {
@@ -1610,7 +1622,8 @@ async function postWithRetry(url, data, options = {}) {
 async function pollJobResult(jobId, options = {}) {
   const intervalMs = options.intervalMs || JOB_POLL_INTERVAL_MS;
   const maxAttempts = options.maxAttempts || JOB_POLL_MAX_ATTEMPTS;
-  const sessionId = options.sessionId || store.get('sessionId');
+  let sessionId = options.sessionId || store.get('sessionId');
+  let refreshed = false;
 
   mainLog('info', 'pollJobResult:start', { jobId, intervalMs, maxAttempts });
 
@@ -1624,6 +1637,11 @@ async function pollJobResult(jobId, options = {}) {
       });
 
       const job = response.data;
+      if (job.status === 'done' && !job.result?.analysis) throw Object.assign(new Error('El job no contiene un resultado válido'), {jobError:true});
+      if (job.status === 'error' && /^DOCUMENT_(AUTH_REQUIRED|SOURCE_PENDING):/.test(job.error) && options.scope && options.queueId) {
+        analysisProgress.save(options.scope,options.queueId,{resumeJob:true,status:'Pendiente de reanudar',error:job.error});
+        throw Object.assign(new Error(job.error),{jobError:true,recoverable:true});
+      }
       const step = queueStepForJob(job.status);
       if (options.queueId && step) {
         if (options.scope) {
@@ -1632,6 +1650,10 @@ async function pollJobResult(jobId, options = {}) {
             patch.analysisResult = { success: true, analysis: job.result?.analysis || '', raw: job.result };
           }
           analysisProgress.save(options.scope, options.queueId, patch);
+          if (job.status === 'done' && axios.post) {
+            // Only acknowledge AFTER local persistence. A lost ack leaks retention, not the result.
+            await axios.post(`${BACKEND_URL}/job/${jobId}/ack`, {sessionId}, {timeout:DEFAULT_TIMEOUT_MS}).catch(()=>{});
+          }
         }
         emitToRenderer('queue-event', {
           type: job.status === 'error' ? 'error' : 'step',
@@ -1663,6 +1685,12 @@ async function pollJobResult(jobId, options = {}) {
     } catch (error) {
       // Errores del propio job (cancelado/fallido): propagar inmediatamente sin reintentar
       if (error.cancelled || error.jobError) throw error;
+      if (error.response?.status===401 && !refreshed) {
+        refreshed=true;
+        const next=await refreshSessionTokens('primary');
+        if (!next || (options.scope && progressScope(BACKEND_URL,next.organizationId,next.email)!==options.scope)) throw new Error('Reautentica la misma cuenta; se conserva el job');
+        sessionId=store.get('sessionId'); continue;
+      }
       // Error de red transitorio — reintentar
       if (error.message && !error.response) {
         mainLog('warn', 'pollJobResult:network-error', {
@@ -1773,16 +1801,19 @@ async function analyzeFilesWithBackendIABatch(items = [], docType = 'albaran', s
       if (scope && queueId) analysisProgress.save(scope, queueId, { analysisResult: result });
       results.push(result);
     } catch (error) {
+      const recoverable = !error.cancelled && (error.recoverable || (item.postProcess?.reservedDrive && !error.jobError && ![400,403,409,413].includes(error.response?.status)));
+      const detail = error.response?.data?.error || error.message || String(error);
+      const message = recoverable ? `Drive confirmado. ${detail}. Reanuda la misma selección.` : detail;
       if (scope && queueId) {
         analysisProgress.save(scope, queueId, {
-          status: error.cancelled ? 'Cancelado' : 'Error',
-          error: error.message || String(error)
+          status: error.cancelled ? 'Cancelado' : recoverable ? 'Pendiente de reanudar' : 'Error',
+          error: message
         });
       }
       if (error.cancelled) {
         results.push({ success: false, cancelled: true, analysis: '', error: 'Cancelado por el usuario' });
       } else {
-        results.push({ success: false, analysis: '', error: error.message || String(error) });
+        results.push({ success: false, analysis: '', error: message, recoverable });
       }
     } finally {
       if (queueId) {
@@ -2014,6 +2045,19 @@ const store = new Store({
 const analysisProgress = createAnalysisProgress(new Store({ name: 'analysis-progress' }));
 let activeProgressScope = null;
 
+async function postReservedJSON(route, body, scope) {
+  const request=()=>{
+    if (!scope || activeProgressScope!==scope) throw new Error('Reautentica la misma cuenta para reanudar');
+    return axios.post(`${BACKEND_URL}${route}`, {...body,sessionId:store.get('sessionId')}, {timeout:DEFAULT_TIMEOUT_MS});
+  };
+  try { return await request(); } catch(e) {
+    if(e.response?.status!==401) throw e;
+    const next=await refreshSessionTokens('primary');
+    if (!next || progressScope(BACKEND_URL,next.organizationId,next.email)!==scope) throw new Error('Reautentica la misma cuenta para reanudar');
+    return request();
+  }
+}
+
 ipcMain.handle('analysis-progress-load', async () => {
   activeProgressScope = null;
   try {
@@ -2037,6 +2081,10 @@ ipcMain.handle('analysis-progress-save', async (event, scope, queueId, patch) =>
     throw new Error('La sesión de la cola ha cambiado');
   }
   return analysisProgress.save(scope, queueId, patch);
+});
+ipcMain.handle('analysis-progress-item', async (event, scope, queueId) => {
+  if (!scope || scope !== activeProgressScope || !store.get('sessionId')) throw new Error('Sesión de cola inválida');
+  return analysisProgress.get(scope,queueId);
 });
 let mainWindow;
 let billingMonitorInterval = null;
@@ -2295,7 +2343,35 @@ ipcMain.handle('search-drive-files', async (event, query) => {
 });
 
 // Subir archivo
-ipcMain.handle('upload-file', async (event, filePath, targetFolderId = null) => {
+ipcMain.handle('upload-file', async (event, filePath, targetFolderId = null, selection = null) => {
+  if (selection) {
+    const { scope, queueId } = selection;
+    const auth = () => {
+      if (!scope || scope !== activeProgressScope || !store.get('sessionId')) throw new Error('Reautentica la misma cuenta para reanudar');
+      return store.get('sessionId');
+    };
+    auth();
+    const saved = analysisProgress.get(scope, queueId);
+    if (!saved || saved.filePath !== filePath) throw new Error('Selección no guardada; no se inició la subida');
+    const json = async (route, ref = {}) => (await postReservedJSON(route, ref, scope)).data;
+    try {
+      return await require('./lib/recoverUpload').recoverUpload({ saved,
+        meta: { filePath, fileName: saved.fileName, queueId, targetFolderId, mimeType: selection.mimeType, fileSize: selection.fileSize, fileSha256: selection.fileSha256 },
+        reserve: async () => (await json('/drive/reserve')).driveId,
+        lookup: async ({ driveId, fileSha256 }) => (await json('/drive/reserved/status', { driveId, fileSha256, queueId, targetFolderId })).file,
+        send: async ({ driveId, fileSha256 }) => {
+          const form = new FormData();
+          for (const [key,value] of Object.entries({ driveId, fileSha256, queueId, targetFolderId, sessionId: auth() })) form.append(key,value);
+          const input = fs.createReadStream(filePath);
+          try {
+            form.append('file',input,{filename:saved.fileName,contentType:selection.mimeType});
+            return (await axios.post(`${BACKEND_URL}/drive/reserved/upload`,form,{ headers:form.getHeaders(),timeout:DRIVE_UPLOAD_TIMEOUT_MS,maxBodyLength:Infinity })).data.file;
+          } finally { input.destroy(); }
+        },
+        save: patch => analysisProgress.save(scope,queueId,patch)
+      });
+    } catch (e) { throw new Error(`Subida pendiente de confirmar (${e.response?.data?.error || e.code || e.message}). Reanuda la misma selección, no la vuelvas a añadir.`); }
+  }
   const sessionId = store.get('sessionId');
 
   try {
@@ -2319,16 +2395,11 @@ ipcMain.handle('upload-file', async (event, filePath, targetFolderId = null) => 
         formData.append('targetFolderId', uploadFolderId);
         formData.append('file', fs.createReadStream(p));
 
-        const response = await postWithRetry(`${BACKEND_URL}/drive/upload`, formData, {
+        // Legacy non-reserved upload (e.g. email attachments): an ambiguous
+        // POST must not be replayed with a consumed stream or a different ID.
+        const response = await axios.post(`${BACKEND_URL}/drive/upload`, formData, {
           timeout: DRIVE_UPLOAD_TIMEOUT_MS,
-          retries: 2,
-          axiosOptions: {
-            headers: {
-              ...formData.getHeaders()
-            },
-            maxContentLength: Infinity,
-            maxBodyLength: Infinity
-          }
+          headers:formData.getHeaders(), maxContentLength:Infinity,maxBodyLength:Infinity
         });
 
         results[current] = response.data;
@@ -2344,7 +2415,7 @@ ipcMain.handle('upload-file', async (event, filePath, targetFolderId = null) => 
     return results.length === 1 ? results[0] : results;
   } catch (error) {
     console.error('Error subiendo archivo:', error);
-    throw new Error(error.response?.data?.error || 'Error al subir archivo');
+    throw new Error(error.response?.data?.error || `No se confirmó la subida (${error.code || error.message}); comprueba Drive antes de repetirla`);
   }
 });
 

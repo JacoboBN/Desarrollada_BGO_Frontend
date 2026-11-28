@@ -96,6 +96,18 @@ test('recuperación real reutiliza el resultado o consulta el job sin reenviar a
   assert.equal(polls, 1);
 });
 
+test('401 en polling renueva credenciales y acusa solo después de guardar el mismo job', async()=>{
+  const progress=createAnalysisProgress(memoryStore());const tokens=[];let token='viejo';
+  const poll=mainFunction('pollJobResult','async function moveDriveFileWithBackoff',{
+    JOB_POLL_INTERVAL_MS:1,JOB_POLL_MAX_ATTEMPTS:3,DEFAULT_TIMEOUT_MS:1,BACKEND_URL:'test',store:{get:()=>token},
+    sleep:async()=>{},mainLog:()=>{},queueStepForJob,analysisProgress:progress,emitToRenderer:()=>{},progressScope:()=> 'org',
+    refreshSessionTokens:async()=>{token='nuevo';return {email:'test',organizationId:'org'};},
+    axios:{get:async(url,{params})=>{assert.equal(url,'test/job/one');tokens.push(params.sessionId);if(tokens.length===1)throw Object.assign(Error('401'),{response:{status:401}});return {data:{status:'done',result:{analysis:'ok'}}};},
+      post:async(url)=>{assert.equal(url,'test/job/one/ack');assert.equal(progress.get('org','q').analysisResult.raw.analysis,'ok');throw Error('acuse perdido');}}
+  });
+  assert.equal((await poll('one',{scope:'org',queueId:'q'})).analysis,'ok');assert.deepEqual(tokens,['viejo','nuevo']);
+});
+
 test('el planificador de interfaz termina y guarda cada documento antes de iniciar el siguiente', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'user.js'), 'utf8');
   const start = source.indexOf('async function scheduleUploadFlow(');

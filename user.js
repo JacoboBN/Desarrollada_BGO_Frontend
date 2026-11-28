@@ -2893,8 +2893,8 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
           const mimeType = guessMimeTypeFromPath(p);
           updateQueueStep(queueId, 'Comprobando duplicado');
           showStatus(`Comprobando si ${fileName} ya fue procesado...`, 'loading');
-          const fileHashMeta = await ipcRenderer.invoke('calculate-file-hash', p, fileName, mimeType);
-          const duplicateCheck = await ipcRenderer.invoke('check-duplicate-file', fileHashMeta);
+          const fileHashMeta = recovered?.uploadRef || await ipcRenderer.invoke('calculate-file-hash', p, fileName, mimeType);
+          const duplicateCheck = !recovered?.uploadRef && await ipcRenderer.invoke('check-duplicate-file', fileHashMeta);
           if (duplicateCheck?.duplicate) {
             const shouldProcessAgain = await showDuplicateProcessedConfirm(fileName, duplicateCheck);
             if (!shouldProcessAgain) {
@@ -2906,7 +2906,8 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
 
           updateQueueStep(queueId, 'Subiendo');
           showStatus(`Subiendo ${fileName}...`, 'loading');
-          const uploadResult = await ipcRenderer.invoke('upload-file', p, target.id);
+          await progressWriteTail;
+          const uploadResult = await ipcRenderer.invoke('upload-file', p, target.id, { scope: progressScope, queueId, mimeType, fileSha256:fileHashMeta.fileSha256, fileSize:fileHashMeta.fileSize });
           if (!uploadResult || !uploadResult.success) {
             throw new Error('Error al subir archivo');
           }
@@ -2916,15 +2917,17 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
             fileName,
             queueId,
             mimeType,
+            targetFolderId: target.id,
             fileSha256: fileHashMeta.fileSha256,
             fileSize: fileHashMeta.fileSize,
+            reservedDrive: true,
             uploadResult,
             uploadedFileId: uploadResult?.file?.id || uploadResult?.fileId || uploadResult?.id
           });
           await saveQueueProgress(queueId, { preparedItem: preparedItems[preparedItems.length - 1] });
-          updateQueueStep(queueId, 'En cola');
+          updateQueueStep(queueId, 'Drive confirmado');
         } catch (error) {
-          markQueueError(queueId, error.message || 'Error desconocido');
+          markQueueError(queueId, error.message || 'Error desconocido', true);
           showStatus(`Error al subir ${fileName}: ${error.message}`, 'error');
         }
       }
@@ -2962,8 +2965,9 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                 originalName: item.fileName,
                 queueId: item.queueId,
                 postProcess: {
+                  reservedDrive: item.reservedDrive === true,
                   sourceDriveFileId: item.uploadedFileId || null,
-                  sourceDriveFromFolderId: target?.id || null,
+                  sourceDriveFromFolderId: item.targetFolderId || target?.id || null,
                   sourceFileName: item.fileName,
                   fileSha256: item.fileSha256 || null,
                   fileSize: item.fileSize ?? null,
@@ -2997,7 +3001,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
               && (analysisResult.analysis || analysisResult?.raw?.analysis)
             );
             if (!analysisSuccess) {
-              throw new Error(analysisResult?.error || 'Error al analizar archivo');
+              throw Object.assign(new Error(analysisResult?.error || 'Error al analizar archivo'), { recoverable: analysisResult?.recoverable });
             }
 
             const detectedDocType = analysisResult?.raw?.documentType || analysisResult?.documentType || docType;
@@ -3309,7 +3313,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
               fileName: item.fileName,
               error: serializeUiError(error)
             });
-            markQueueError(item.queueId, error.message || 'Error desconocido');
+            markQueueError(item.queueId, error.message || 'Error desconocido', error.recoverable === true);
             showStatus(`Error al procesar ${item.fileName}: ${error.message}`, 'error');
           } finally {
             await progressWriteTail;
@@ -3322,7 +3326,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
     uiLog('error', 'uploadFilesToFolder:error', serializeUiError(error));
     for (const item of selectedFilePaths || []) {
       if (item?.queueId && !TERMINAL_QUEUE_STATUSES.has(uploadQueue.get(item.queueId)?.status)) {
-        markQueueError(item.queueId, error.message || 'Error al preparar documento');
+        markQueueError(item.queueId, error.message || 'Error al preparar documento', true);
       }
     }
     showStatus('Error al subir archivo: ' + error.message, 'error');
@@ -4294,14 +4298,14 @@ function requestCancelQueueItem(id) {
   markQueueCancelled(id);
 }
 
-function markQueueError(id, message) {
+function markQueueError(id, message, recoverable = false) {
   const item = uploadQueue.get(id);
   if (!item) return;
   if (item.status === 'Cancelado') return;
-  item.status = 'Error';
+  item.status = recoverable ? 'Pendiente de reanudar' : 'Error';
   item.error = message || 'Error';
   uploadQueue.set(id, item);
-  saveQueueProgress(id, { status: 'Error', error: item.error });
+  saveQueueProgress(id, { status: item.status, error: item.error });
   selectedQueueIds.delete(id);
   renderQueue();
 }
@@ -4421,6 +4425,22 @@ function renderQueue() {
     const statusLabel = document.createElement('span');
     statusLabel.className = 'queue-step';
     statusLabel.textContent = item.status;
+    if (item.status === 'Pendiente de reanudar') {
+      const retry = document.createElement('button'); retry.textContent = 'Reanudar';
+      retry.onclick = async () => {
+        retry.disabled = true;
+        try {
+          await progressWriteTail;
+          const scope = progressScope;
+          const saved = await ipcRenderer.invoke('analysis-progress-item', scope, id);
+          if (!saved || scope !== progressScope) throw new Error('Reautentica la misma cuenta');
+          updateQueueStep(id, 'En cola');
+          await enqueueUploadFlow(() => uploadFilesToFolder(saved.parentFolderName, [saved]), {label:'Reanudar'});
+        } catch(e) { showStatus('No se pudo reanudar', 'error', e.message); }
+        finally { retry.disabled=false; }
+      };
+      leftRow.appendChild(retry);
+    }
     statusLabel.setAttribute('role', 'status');
     leftRow.appendChild(statusLabel);
     headerRow.appendChild(leftRow);
