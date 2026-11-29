@@ -49,7 +49,8 @@ const ENABLE_STARTUP_NO_PROCESADO_SCAN = readBooleanEnv('ENABLE_STARTUP_NO_PROCE
 
 // Configurar logging para actualizaciones
 log.transports.file.level = 'info';
-autoUpdater.logger = log;
+// Updater messages and provider Error objects may contain URLs, headers or response bodies.
+autoUpdater.logger = Object.fromEntries(['info','warn','error','debug'].map(level => [level,()=>log[level]('[Updater] '+level)]));
 autoUpdater.autoDownload = true;
 
 const updaterState = {
@@ -98,30 +99,7 @@ const ANALYZE_ENDPOINTS = {
 const MAIN_LOG_PREFIX = '[Frontend-Main]';
 
 function serializeError(error) {
-  if (!error) return null;
-  return {
-    message: error.message,
-    name: error.name,
-    stack: error.stack,
-    code: error.code,
-    status: error?.response?.status,
-    data: error?.response?.data
-  };
-}
-
-function summarizeArgs(args = []) {
-  return (Array.isArray(args) ? args : []).map((value) => {
-    if (value === null || value === undefined) return value;
-    if (Array.isArray(value)) return { type: 'array', length: value.length };
-    if (typeof value === 'string') return value.length > 120 ? `${value.slice(0, 120)}...` : value;
-    if (typeof value === 'object') {
-      return {
-        type: 'object',
-        keys: Object.keys(value).slice(0, 10)
-      };
-    }
-    return value;
-  });
+  return {status:Number.isInteger(error?.response?.status)?error.response.status:undefined};
 }
 
 function mainLog(level = 'info', message = '', data = undefined) {
@@ -134,12 +112,10 @@ function mainLog(level = 'info', message = '', data = undefined) {
   const timestamp = new Date().toISOString();
   const text = `${MAIN_LOG_PREFIX} ${timestamp} ${message}`;
 
-  if (data === undefined) {
-    log[method](text);
-    return;
-  }
-
-  log[method](text, data);
+  const details = {};
+  if (Number.isFinite(data?.durationMs)) details.durationMs=data.durationMs;
+  if (Number.isInteger(data?.status)) details.status=data.status;
+  log[method](text, details);
 }
 
 const originalIpcMainHandle = ipcMain.handle.bind(ipcMain);
@@ -152,7 +128,7 @@ ipcMain.handle = (channel, listener) => {
     const startedAt = Date.now();
     mainLog('info', 'IPC call:start', {
       channel,
-      args: summarizeArgs(args)
+      argumentCount: args.length
     });
 
     try {
@@ -161,14 +137,16 @@ ipcMain.handle = (channel, listener) => {
         channel,
         durationMs: Date.now() - startedAt
       });
-      return result;
+      return {ok:true,value:result};
     } catch (error) {
       mainLog('error', 'IPC call:error', {
         channel,
         durationMs: Date.now() - startedAt,
         error: serializeError(error)
       });
-      throw error;
+      // Electron logs rejected handlers (including stacks) independently of
+      // electron-log. Deliver expected failures as data; preload rethrows.
+      return {ok:false,message:error instanceof Error ? error.message : 'Operación fallida'};
     }
   });
 };
@@ -1389,7 +1367,7 @@ async function analyzeFileWithBackendIA(filePath, mimeType = '', originalName = 
       if (saved.resumeJob) {
         // The retry itself can lose its reply. Poll first: never rewind a job
         // that already resumed, completed, or requires manual review.
-        const {data:job}=await axios.get(`${BACKEND_URL}/job/${saved.jobId}`, {params:{sessionId},timeout:DEFAULT_TIMEOUT_MS});
+        const {data:job}=await readJob(saved.jobId,uploadCredentials(scope, sessionId));
         if (job.status==='error' && /^DOCUMENT_(AUTH_REQUIRED|SOURCE_PENDING):/.test(job.error)) await postReservedJSON(`/job/${saved.jobId}/retry`, {}, scope);
         analysisProgress.save(scope,queueId,{resumeJob:false});
       }
@@ -1496,6 +1474,7 @@ function setStoredAuth({ sessionId, refreshToken } = {}, purpose = 'primary') {
   });
 }
 
+const verifications=new Map();
 async function refreshSessionTokens(purpose = 'primary', validate = null) {
   const { sessionId, refreshToken } = getStoredAuth(purpose);
   if (!sessionId) {
@@ -1508,14 +1487,18 @@ async function refreshSessionTokens(purpose = 'primary', validate = null) {
     hasRefreshToken: Boolean(refreshToken)
   });
 
-  const response = await axios.post(`${BACKEND_URL}/auth/verify`, {
-    sessionId,
-    refreshToken: refreshToken || null
-  }, {
-    timeout: DEFAULT_TIMEOUT_MS
-  });
+  let pending=verifications.get(purpose);
+  if (!pending || pending.sessionId!==sessionId || pending.refreshToken!==refreshToken) {
+    const promise=axios.post(`${BACKEND_URL}/auth/verify`,{sessionId,refreshToken},{timeout:DEFAULT_TIMEOUT_MS,maxRedirects:0});
+    pending={sessionId,refreshToken,promise};verifications.set(purpose,pending);
+  }
+  let response;
+  try { response=await pending.promise; }
+  finally {if(verifications.get(purpose)===pending)verifications.delete(purpose);}
 
   const nextSessionId = response?.data?.sessionId;
+  const current=getStoredAuth(purpose);
+  if (current.sessionId!==sessionId && current.sessionId!==nextSessionId) throw Error('La sesión cambió durante la renovación');
   if (validate) validate(response.data);
   const nextRefreshToken = response?.data?.refreshToken;
   if (nextSessionId || nextRefreshToken) {
@@ -1626,11 +1609,18 @@ async function postWithRetry(url, data, options = {}) {
  * Hace polling a GET /job/:id hasta que el job tenga status 'done' o 'error'.
  * Retorna el result del job si se completa con éxito, lanza error si falla o hay timeout.
  */
+async function readJob(jobId,auth) {
+  const request=token=>axios.get(`${BACKEND_URL}/job/${jobId}`,{timeout:DEFAULT_TIMEOUT_MS,maxRedirects:0,headers:{Authorization:`Bearer ${token}`}});
+  const token=auth.getToken();
+  try {return await request(token);} catch(e) {
+    if(e.response?.status!==401) throw e;
+    await auth.renew(token);return request(auth.getToken());
+  }
+}
 async function pollJobResult(jobId, options = {}) {
   const intervalMs = options.intervalMs || JOB_POLL_INTERVAL_MS;
   const maxAttempts = options.maxAttempts || JOB_POLL_MAX_ATTEMPTS;
-  let sessionId = options.sessionId || store.get('sessionId');
-  let refreshed = false;
+  const auth = uploadCredentials(options.scope,store.get('sessionId'));
 
   mainLog('info', 'pollJobResult:start', { jobId, intervalMs, maxAttempts });
 
@@ -1638,10 +1628,7 @@ async function pollJobResult(jobId, options = {}) {
     await sleep(intervalMs);
 
     try {
-      const response = await axios.get(`${BACKEND_URL}/job/${jobId}`, {
-        timeout: DEFAULT_TIMEOUT_MS,
-        params: { sessionId }
-      });
+      const response = await readJob(jobId,auth);
 
       const job = response.data;
       if (job.status === 'done' && !job.result?.analysis) throw Object.assign(new Error('El job no contiene un resultado válido'), {jobError:true});
@@ -1659,7 +1646,7 @@ async function pollJobResult(jobId, options = {}) {
           analysisProgress.save(options.scope, options.queueId, patch);
           if (job.status === 'done' && axios.post) {
             // Only acknowledge AFTER local persistence. A lost ack leaks retention, not the result.
-            await axios.post(`${BACKEND_URL}/job/${jobId}/ack`, {sessionId}, {timeout:DEFAULT_TIMEOUT_MS}).catch(()=>{});
+            await axios.post(`${BACKEND_URL}/job/${jobId}/ack`, {sessionId:auth.getToken()}, {timeout:DEFAULT_TIMEOUT_MS}).catch(()=>{});
           }
         }
         emitToRenderer('queue-event', {
@@ -1692,14 +1679,8 @@ async function pollJobResult(jobId, options = {}) {
     } catch (error) {
       // Errores del propio job (cancelado/fallido): propagar inmediatamente sin reintentar
       if (error.cancelled || error.jobError) throw error;
-      if (error.response?.status===401 && !refreshed) {
-        refreshed=true;
-        const next=await refreshSessionTokens('primary');
-        if (!next || (options.scope && progressScope(BACKEND_URL,next.organizationId,next.email)!==options.scope)) throw new Error('Reautentica la misma cuenta; se conserva el job');
-        sessionId=store.get('sessionId'); continue;
-      }
       // Error de red transitorio — reintentar
-      if (error.message && !error.response) {
+      if (!error.response && (error.request || ['ECONNRESET','ECONNREFUSED','ECONNABORTED','ETIMEDOUT','ERR_NETWORK','ENOTFOUND'].includes(error.code))) {
         mainLog('warn', 'pollJobResult:network-error', {
           jobId,
           attempt,
@@ -2061,7 +2042,7 @@ function uploadCredentials(scope, initial) {
   return { getToken, renew: async rejected => {
     if (getToken() !== rejected) return; // same scoped account already refreshed
     const next = await refreshSessionTokens('primary', info => {
-      if (getToken() !== rejected || !info?.sessionId || (scope && progressScope(BACKEND_URL,info.organizationId,info.email)!==scope))
+      if (!info?.sessionId || (scope && (activeProgressScope!==scope || progressScope(BACKEND_URL,info.organizationId,info.email)!==scope)))
         throw Error('Reautentica la misma cuenta para reanudar');
     });
     pinned = next.sessionId;
@@ -2069,14 +2050,14 @@ function uploadCredentials(scope, initial) {
 }
 
 async function postReservedJSON(route, body, scope) {
+  const auth=uploadCredentials(scope,store.get('sessionId')), token=auth.getToken();
   const request=()=>{
     if (!scope || activeProgressScope!==scope) throw new Error('Reautentica la misma cuenta para reanudar');
     return axios.post(`${BACKEND_URL}${route}`, {...body,sessionId:store.get('sessionId')}, {timeout:DEFAULT_TIMEOUT_MS});
   };
   try { return await request(); } catch(e) {
     if(e.response?.status!==401) throw e;
-    const next=await refreshSessionTokens('primary');
-    if (!next || progressScope(BACKEND_URL,next.organizationId,next.email)!==scope) throw new Error('Reautentica la misma cuenta para reanudar');
+    await auth.renew(token);
     return request();
   }
 }
@@ -2171,7 +2152,7 @@ app.whenReady().then(() => {
 
   // Verificar actualizaciones disponibles
   autoUpdater.checkForUpdatesAndNotify().catch((error) => {
-    log.error('checkForUpdatesAndNotify error', error);
+    log.error('checkForUpdatesAndNotify error');
     updateUpdaterState({
       status: 'error',
       message: `No se pudo comprobar actualizaciones: ${error?.message || error}`
@@ -2188,7 +2169,7 @@ app.whenReady().then(() => {
   });
 
   autoUpdater.on('update-available', (info) => {
-    log.info('Update available', info);
+    log.info('Update available');
     updateUpdaterState({
       status: 'available',
       message: `Nueva versión disponible (${info?.version || 'desconocida'}). Descargando...`,
@@ -2198,7 +2179,7 @@ app.whenReady().then(() => {
   });
 
   autoUpdater.on('update-not-available', (info) => {
-    log.info('Update not available', info);
+    log.info('Update not available');
     updateUpdaterState({
       status: 'up-to-date',
       message: 'Ya tienes la última versión disponible.',
@@ -2208,16 +2189,16 @@ app.whenReady().then(() => {
   });
 
   autoUpdater.on('error', (err) => {
-    log.error('Updater error', err);
+    log.error('Updater error');
     updateUpdaterState({
       status: 'error',
-      message: `Error de actualización: ${err?.message || err}`,
+      message: 'No se pudo completar la actualización.',
       progress: null
     });
   });
 
   autoUpdater.on('download-progress', (p) => {
-    log.info('Download progress', p);
+    log.info('Download progress');
     updateUpdaterState({
       status: 'downloading',
       message: `Descargando actualización... ${Math.round(p?.percent || 0)}%`,
@@ -2278,6 +2259,10 @@ ipcMain.handle('google-login', async (event, isUser = false, purpose = 'primary'
       // Solicitud cliente: monitor de email desactivado.
       // startBillingMonitor();
     } else {
+      // Invalidate any live selection before replacing the primary identity.
+      // Persistent checkpoints are reloaded after verifying the new scope.
+      activeProgressScope=null;
+      fileAuthority.clear();
       store.set('sessionId', verifiedSessionId);
 
       const mode = store.get('billingMode');
@@ -2302,7 +2287,7 @@ ipcMain.handle('google-login', async (event, isUser = false, purpose = 'primary'
     return {email:userData.email};
     
   } catch (error) {
-    console.error('Error en login:', error);
+    console.error('Error en login:');
     const isConnectionRefused = error?.code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(String(error?.message || ''));
     if (isConnectionRefused) {
       throw new Error(`No se pudo conectar al backend (${BACKEND_URL}). Si quieres backend local, arráncalo y define BACKEND_URL=http://127.0.0.1:3000`);
@@ -2319,7 +2304,7 @@ async function waitForAuth(sessionId, maxAttempts = 60) {
     try {
       const response = await axios.post(`${BACKEND_URL}/auth/verify`, {
         sessionId
-      });
+      },{timeout:DEFAULT_TIMEOUT_MS,maxRedirects:0});
 
       if (response.data.email && response.data.sessionId) {
         return response.data;
@@ -2345,7 +2330,7 @@ ipcMain.handle('share-folder', async (event, emails, folderId = null) => {
     
     return response.data;
   } catch (error) {
-    console.error('Error compartiendo carpeta:', error);
+    console.error('Error compartiendo carpeta:');
     throw new Error(error.response?.data?.error || 'Error al compartir carpeta');
   }
 });
@@ -2361,7 +2346,7 @@ ipcMain.handle('search-drive-files', async (event, query) => {
 
     return response.data;
   } catch (error) {
-    console.error('Error buscando archivos en Drive:', error);
+    console.error('Error buscando archivos en Drive:');
     throw new Error(error.response?.data?.error || 'Error al buscar archivos');
   }
 });
@@ -2440,7 +2425,7 @@ ipcMain.handle('list-folders', async () => {
     const response = await postWithRetry(`${BACKEND_URL}/drive/list-folders`, { sessionId });
     return response.data.folders || [];
   } catch (error) {
-    console.error('Error listando carpetas:', error);
+    console.error('Error listando carpetas:');
     return [];
   }
 });
@@ -2452,7 +2437,7 @@ ipcMain.handle('list-contents', async (event, folderId = null) => {
     const response = await postWithRetry(`${BACKEND_URL}/drive/list-contents`, { sessionId, folderId });
     return response.data;
   } catch (error) {
-    console.error('Error listando contenido:', error);
+    console.error('Error listando contenido:');
     return { files: [], folderId: null };
   }
 });
@@ -2463,7 +2448,7 @@ ipcMain.handle('open-external', async (event, url) => {
     await shell.openExternal(security.external(url));
     return true;
   } catch (e) {
-    console.error('Error abriendo URL externa:', e);
+    console.error('Error abriendo URL externa:');
     return false;
   }
 });
@@ -2639,7 +2624,7 @@ ipcMain.handle('create-folder', async (event, name, parentId = null) => {
     const response = await postWithRetry(`${BACKEND_URL}/drive/create-folder`, { sessionId, name, parentId });
     return response.data;
   } catch (error) {
-    console.error('Error creando carpeta:', error);
+    console.error('Error creando carpeta:');
     throw new Error(error.response?.data?.error || 'Error al crear carpeta');
   }
 });
@@ -2678,7 +2663,7 @@ ipcMain.handle('choose-folder', async (event, fileName) => {
     // Selección de carpeta existente
     return folders[response].id;
   } catch (error) {
-    console.error('Error en choose-folder:', error);
+    console.error('Error en choose-folder:');
     return null;
   }
 });
@@ -2769,7 +2754,7 @@ ipcMain.handle('updater-install-now', async () => {
     try {
       autoUpdater.quitAndInstall();
     } catch (error) {
-      log.error('quitAndInstall error', error);
+      log.error('quitAndInstall error');
     }
   }, 300);
   return { ok: true };
@@ -2798,20 +2783,13 @@ ipcMain.handle('set-billing-email-same', async () => {
     throw new Error('No hay sesión principal activa');
   }
 
-  const verifyResp = await postWithRetry(`${BACKEND_URL}/auth/verify`, {
-    sessionId: primarySessionId,
-    refreshToken: primaryRefreshToken
-  }, { retries: 1, allowAuthRefresh: false });
-  const email = verifyResp?.data?.email || null;
-  setStoredAuth({
-    sessionId: verifyResp?.data?.sessionId,
-    refreshToken: verifyResp?.data?.refreshToken
-  }, 'primary');
+  const info = await refreshSessionTokens('primary');
+  const email = info?.email || null;
 
   store.set('billingMode', 'same');
-  store.set('billingSessionId', verifyResp?.data?.sessionId || primarySessionId);
-  if (verifyResp?.data?.refreshToken || primaryRefreshToken) {
-    store.set('billingRefreshToken', verifyResp?.data?.refreshToken || primaryRefreshToken);
+  store.set('billingSessionId', info?.sessionId || primarySessionId);
+  if (info?.refreshToken || primaryRefreshToken) {
+    store.set('billingRefreshToken', info?.refreshToken || primaryRefreshToken);
   } else {
     store.delete('billingRefreshToken');
   }
@@ -2883,7 +2861,7 @@ async function getOrCreateAlbaranesNoProcesadoFolder(sessionId) {
 
     return noProcesadoFolder.id;
   } catch (error) {
-    console.error('Error finding or creating Albaranes/No procesado folder:', error);
+    console.error('Error finding or creating Albaranes/No procesado folder:');
     throw new Error('Error al encontrar o crear carpeta Albaranes/No procesado');
   }
 }
@@ -2970,7 +2948,7 @@ ipcMain.handle('ocr-document', async (event, filePath, mimeType, originalName) =
   try {
     return await performLocalOCR(filePath, mimeType, originalName);
   } catch (error) {
-    console.error('Error en OCR:', error);
+    console.error('Error en OCR:');
     throw new Error(error.message || 'Error en OCR');
   }
 });
@@ -2997,7 +2975,7 @@ ipcMain.handle('send-email', async (event, payload) => {
     });
     return response.data;
   } catch (error) {
-    console.error('Error enviando email:', error);
+    console.error('Error enviando email:');
     const details = error.response?.data?.details;
     const baseMessage = error.response?.data?.error || 'Error al enviar email';
     const message = details ? `${baseMessage}: ${JSON.stringify(details)}` : baseMessage;
@@ -3021,7 +2999,7 @@ ipcMain.handle('send-deduped-email', async (event, payload = {}) => {
     });
     return response.data;
   } catch (error) {
-    console.error('Error enviando email deduplicado:', error);
+    console.error('Error enviando email deduplicado:');
     const details = error.response?.data?.details;
     const baseMessage = error.response?.data?.error || error.message || 'Error al enviar email';
     throw new Error(details ? `${baseMessage}: ${JSON.stringify(details)}` : baseMessage);
@@ -3068,7 +3046,7 @@ ipcMain.handle('move-file', async (event, fileId, addParents = [], removeParents
   try {
     return await moveDriveFileWithBackoff(fileId, addList, removeList);
   } catch (error) {
-    console.error('Error moviendo archivo:', error);
+    console.error('Error moviendo archivo:');
     throw new Error(error.response?.data?.error || 'Error al mover archivo');
   }
 });
@@ -3084,7 +3062,7 @@ function emitToRenderer(channel, payload) {
   try {
     mainWindow.webContents.send(channel, payload);
   } catch (e) {
-    log.warn(`No se pudo enviar evento ${channel}:`, e);
+    log.warn('No se pudo enviar evento');
   }
 }
 
@@ -3153,7 +3131,7 @@ async function processNoProcesadoFileWithEvents(fileMeta, queueId, options = {})
         fs.unlinkSync(localPath);
       }
     } catch (cleanupError) {
-      log.warn('No se pudo limpiar archivo temporal descargado:', cleanupError);
+      log.warn('No se pudo limpiar archivo temporal descargado:');
     }
   }
 }
@@ -3405,7 +3383,7 @@ async function readLastProcessedEmailState() {
       };
     }
   } catch (error) {
-    log.warn('No se pudo leer Ult_email.txt:', error?.message || error);
+    log.warn('No se pudo leer Ult_email.txt:');
     return { tracking, state: null };
   }
   */
@@ -3891,7 +3869,7 @@ async function compareFacturaWithAlbaranes({ facturaAnalysisText, rootFolderName
         documentosFolderId: documentosFolder.id
       });
     } catch (moveError) {
-      log.warn(`No se pudo mover albarán ${albaranNum} a Documentos:`, moveError);
+      log.warn('No se pudo mover el documento');
     }
 
     try {
@@ -3904,7 +3882,7 @@ async function compareFacturaWithAlbaranes({ facturaAnalysisText, rootFolderName
         await moveDriveFileToFolder(totalTxt, albaranesInformesDocumentosFolder.id, totalTxt.sourceFolderId || null);
       }
     } catch (txtMoveError) {
-      log.warn(`No se pudieron mover TXT del albarán ${albaranNum} a Documentos-Informes:`, txtMoveError);
+      log.warn('No se pudieron mover documentos');
     }
 
     matchedAlbaranes.push(albaranNum);
@@ -3962,7 +3940,7 @@ async function compareFacturaWithAlbaranes({ facturaAnalysisText, rootFolderName
       facturasInformesDocumentosFolder?.id
     );
   } catch (txtMoveError) {
-    log.warn('No se pudieron mover los TXT de factura a Documentos-Informes:', txtMoveError);
+    log.warn('No se pudieron mover los TXT de factura a Documentos-Informes:');
   }
 
   if (!overallIssues.length) {
@@ -4391,7 +4369,7 @@ async function scanNoProcesado(trigger = 'startup') {
     try {
       await forcePendingFacturasComparison('startup-auto');
     } catch (error) {
-      log.warn('No se pudo ejecutar comparación forzada sin archivos nuevos:', error);
+      log.warn('No se pudo ejecutar comparación forzada sin archivos nuevos:');
     }
     startupScanState.inProgress = false;
     startupScanState.completed = true;
@@ -4426,14 +4404,14 @@ async function scanNoProcesado(trigger = 'startup') {
         id: queueId,
         message: error.message || 'Error desconocido'
       });
-      log.error('Error procesando archivo en scan inicial:', error);
+      log.error('Error procesando archivo en scan inicial:');
     }
   }
 
   try {
     await forcePendingFacturasComparison('startup-auto');
   } catch (error) {
-    log.warn('No se pudo ejecutar comparación forzada tras scan inicial:', error);
+    log.warn('No se pudo ejecutar comparación forzada tras scan inicial:');
   }
 
   emitToRenderer('startup-status', { message: 'Análisis inicial completado.' });
@@ -4455,7 +4433,7 @@ ipcMain.handle('logout', async () => {
       refreshToken
     }, { allowAuthRefresh: false });
   } catch (error) {
-    console.error('Error en logout:', error);
+    console.error('Error en logout:');
   }
 
   store.clear();
@@ -4768,7 +4746,7 @@ async function runBillingMonitorCycle() {
           await processBillingAttachmentAsFactura(attachment);
         } catch (error) {
           ok = false;
-          log.error('Error procesando adjunto de facturas por email:', error);
+          log.error('Error procesando adjunto de facturas por email:');
         }
       }
 
@@ -4793,7 +4771,7 @@ async function runBillingMonitorCycle() {
       date: lastEmailState?.date || null
     });
   } catch (error) {
-    log.error('Error en ciclo del monitor de facturas por email:', error);
+    log.error('Error en ciclo del monitor de facturas por email:');
     mainLog('error', 'runBillingMonitorCycle:error', serializeError(error));
   } finally {
     billingMonitorRunning = false;

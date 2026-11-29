@@ -15,6 +15,8 @@ const child = { ...folder, id: 'folder-2', name: 'Subcarpeta <em>2026</em>', par
 const doc = { id: 'doc-1', name: `Factura <i>1</i> & "2".pdf`, mimeType: 'application/pdf', size: 20 };
 const opened = [];
 const visited = [];
+const handle=ipcMain.handle.bind(ipcMain);
+ipcMain.handle=(op,fn)=>handle(op,async(...args)=>({ok:true,value:await fn(...args)}));
 let recoveryRequests=0;
 ipcMain.handle('recover-pending',(_,scope,requested)=>{
   assert.equal(scope,'recovery-test');assert.deepEqual(requested,['old-a','old-b']);recoveryRequests++;

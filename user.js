@@ -510,7 +510,7 @@ async function comparePendingFacturasIfReady() {
             });
             showStatus(`Aviso enviado: faltan albaranes para ${item?.fileName || 'factura'}.`, 'loading');
           } catch (emailError) {
-            console.warn('No se pudo enviar aviso de albaranes faltantes:', emailError);
+            console.warn('No se pudo enviar aviso de albaranes faltantes:');
             showStatus(`No se pudo enviar aviso por albaranes faltantes: ${emailError?.message || emailError}`, 'error');
           }
           continue;
@@ -555,7 +555,7 @@ async function comparePendingFacturasIfReady() {
           });
           showStatus(`Aviso enviado: faltan albaranes para ${item?.fileName || 'factura'}.`, 'loading');
         } catch (emailError) {
-          console.warn('No se pudo enviar aviso de albaranes faltantes (compare):', emailError);
+          console.warn('No se pudo enviar aviso de albaranes faltantes (compare):');
           showStatus(`No se pudo enviar aviso por albaranes faltantes: ${emailError?.message || emailError}`, 'error');
         }
         continue;
@@ -698,11 +698,7 @@ function uiLog(level = 'log', message = '', data = undefined) {
 
   const method = 'error';
   const timestamp = new Date().toISOString();
-  if (data === undefined) {
-    console[method](`${RENDERER_LOG_PREFIX} ${timestamp} ${message}`);
-    return;
-  }
-  console[method](`${RENDERER_LOG_PREFIX} ${timestamp} ${message}`, data);
+  console[method](`${RENDERER_LOG_PREFIX} ${timestamp} ${message}`);
 }
 
 function classifyBackendError(input = '') {
@@ -785,6 +781,7 @@ if (backendAlertClose) {
 }
 
 window.addEventListener('error', (event) => {
+  event.preventDefault(); // do not let Chromium print a second, raw error
   uiLog('error', 'window.error', {
     message: event?.message,
     filename: event?.filename,
@@ -795,6 +792,7 @@ window.addEventListener('error', (event) => {
 });
 
 window.addEventListener('unhandledrejection', (event) => {
+  event.preventDefault();
   uiLog('error', 'window.unhandledrejection', {
     reason: serializeUiError(event?.reason) || event?.reason
   });
@@ -1725,7 +1723,7 @@ async function comparePendingInvoicesByDatabaseAndMove(folders = {}) {
     try {
       await sendDatabaseComparisonEmailIfNeeded(comparison);
     } catch (emailError) {
-      console.warn('No se pudo enviar email de comparación pendiente:', emailError);
+      console.warn('No se pudo enviar email de comparación pendiente:');
     }
     await moveDatabaseComparisonDocuments(comparison, folders);
   }
@@ -1748,7 +1746,7 @@ async function compareSelectedInvoicesByDatabaseAndMove(invoiceIds = [], folders
     try {
       await sendDatabaseComparisonEmailIfNeeded(comparison);
     } catch (emailError) {
-      console.warn('No se pudo enviar email de comparación seleccionada:', emailError);
+      console.warn('No se pudo enviar email de comparación seleccionada:');
     }
     await moveDatabaseComparisonDocuments(comparison, folders);
   }
@@ -2663,7 +2661,7 @@ async function checkSession() {
         'error',
         folderError?.message || String(folderError || '')
       );
-      console.warn('No se pudieron crear carpetas estándar:', folderError);
+      console.warn('No se pudieron crear carpetas estándar:');
     }
     // Solicitud cliente: desactivar procesos automáticos no ligados a Subir Albarán/Factura.
     // Se omiten setup de monitor de facturas por email y escaneo inicial de carpetas.
@@ -2710,7 +2708,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
           'error',
           folderError?.message || String(folderError || '')
         );
-        console.warn('No se pudieron crear carpetas estándar:', folderError);
+        console.warn('No se pudieron crear carpetas estándar:');
       }
       const docType = 'auto';
       const parentFolder = await findFolderByName('Albaranes', true);
@@ -2737,7 +2735,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
         facturasNoComparadoFolder = await getOrCreateChildFolder(facturasFolder.id, 'No comparado');
         facturasDocumentosFolder = await getOrCreateChildFolder(facturasFolder.id, 'Documentos');
       } catch (folderError) {
-        console.warn('No se pudo preparar la estructura de documentos:', folderError);
+        console.warn('No se pudo preparar la estructura de documentos:');
         throw folderError;
       }
 
@@ -2906,7 +2904,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                 showStatus(`Aviso de errores de extracción enviado para ${item.fileName}.`, 'loading');
               }
             } catch (emailError) {
-              console.warn('No se pudo enviar email de errores de extracción:', emailError);
+              console.warn('No se pudo enviar email de errores de extracción:');
               showStatus(`No se pudo enviar aviso de errores para ${item.fileName}.`, 'error');
             }
 
@@ -2929,7 +2927,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                     showStatus(`Email de comparación enviado para ${item.fileName}.`, 'loading');
                   }
                 } catch (emailError) {
-                  console.warn('No se pudo enviar email de comparación de factura:', emailError);
+                  console.warn('No se pudo enviar email de comparación de factura:');
                   showStatus(`No se pudo enviar email de comparación para ${item.fileName}.`, 'error');
                 }
 
@@ -3077,7 +3075,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                     showStatus(`Email de incongruencias enviado para ${item.fileName}`, 'success');
                     // SOLICITUD CLIENTE: no enviar email adicional basado en confianza IA / reglas no-totales.
                   } catch (emailError) {
-                    console.error('Error enviando email de incongruencias:', emailError);
+                    console.error('Error enviando email de incongruencias:');
                     showStatus(`No se pudo enviar email de incongruencias: ${emailError.message || emailError}`, 'error');
                     throw emailError;
                   }
@@ -3135,7 +3133,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                     showStatus(`Email de validación enviado para ${item.fileName}`, 'success');
                     // SOLICITUD CLIENTE: no enviar email adicional por baja confianza IA.
                   } catch (emailOkError) {
-                    console.error('Error enviando email de validación:', emailOkError);
+                    console.error('Error enviando email de validación:');
                     showStatus(`No se pudo enviar email de validación: ${emailOkError.message || emailOkError}`, 'error');
                     throw emailOkError;
                   }
@@ -3157,7 +3155,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                   fileName: item.fileName,
                   error: serializeUiError(compareError)
                 });
-                console.warn('Error comparando factura con albaranes:', compareError);
+                console.warn('Error comparando factura con albaranes:');
                 throw compareError;
               }
             }
@@ -3175,7 +3173,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                   albaranesNoComparadoFolderId: noComparadoFolder?.id || null
                 });
                 if (selectedComparison?.failed) {
-                  console.warn('Algunas facturas afectadas por el albarán no pudieron compararse por BBDD:', selectedComparison.failedItems);
+                  console.warn('Algunas facturas afectadas por el albarán no pudieron compararse por BBDD:');
                 }
                 updateQueueStep(item.queueId, 'Comparado');
               }
@@ -3334,7 +3332,7 @@ async function performSearch(query) {
       query: trimmed,
       error: serializeUiError(error)
     });
-    console.error('Error en búsqueda:', error);
+    console.error('Error en búsqueda:');
     renderSearchResults([], trimmed);
     showStatus('No se pudo completar la búsqueda', 'error');
   }
@@ -3448,7 +3446,7 @@ async function loadFolderTree() {
     return tree;
   } catch (err) {
     uiLog('error', 'loadFolderTree:error', serializeUiError(err));
-    console.error('Error loading folder tree:', err);
+    console.error('Error loading folder tree:');
     return {};
   }
 }
@@ -3466,7 +3464,7 @@ async function findFolderByName(targetName, rootOnly = false) {
     const folders = Array.isArray(res) ? res : (res.folders || []);
     return folders.find(f => (f.name || '').toLowerCase() === targetName.toLowerCase()) || null;
   } catch (err) {
-    console.error('Error buscando carpeta:', err);
+    console.error('Error buscando carpeta:');
     return null;
   }
 }
@@ -3484,7 +3482,7 @@ async function getOrCreateNoProcesadoFolder(parentId) {
 
     return noProcesado;
   } catch (error) {
-    console.error('Error obteniendo/creando No procesado:', error);
+    console.error('Error obteniendo/creando No procesado:');
     throw new Error('Error al encontrar o crear carpeta No procesado');
   }
 }
@@ -3633,7 +3631,7 @@ async function loadFolderContents(folderId = null, pushToBreadcrumb = true, fold
         }
       }
     } catch (e) {
-      console.warn('No se pudo ajustar visibilidad de compartir:', e);
+      console.warn('No se pudo ajustar visibilidad de compartir:');
     }
 
     const folders = files.filter(f => f.mimeType === 'application/vnd.google-apps.folder');

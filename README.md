@@ -234,6 +234,21 @@ npm audit
 
 ## Problemas frecuentes
 
+### Sesión y diagnóstico sin credenciales (bloque 4)
+
+El proceso principal conserva el comprobante de login; no se envía al navegador
+ni al renderer. El callback y el canje son de un solo uso. Si el canje o la
+rotación del refresh ya se confirmó en el servidor pero se perdió la respuesta,
+iniciar sesión de nuevo con **la misma cuenta** y reanudar la cola existente.
+No borrar el perfil ni crear otra reserva para intentar recuperar un token.
+El polling usa `Authorization` y conserva `jobId`; un 401 sólo autoriza un nuevo
+intento con credenciales verificadas. Un refresh revocado requiere nuevo login.
+
+Los logs de aplicación (principal, updater y renderer) no deben incluir cuerpos
+HTTP, argumentos IPC, errores de Axios/Google completos ni URLs OAuth. Para
+soporte, reproducir con cuenta de prueba y compartir el evento y la hora,
+no el perfil de Electron, las cabeceras o la URL de retorno del navegador.
+
 ### No conecta con backend local
 
 Arranca el backend en `http://localhost:3000` y usa:

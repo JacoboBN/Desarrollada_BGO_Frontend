@@ -63,6 +63,11 @@ function mainFunction(name, next, mocks) {
   const end = mainSource.indexOf(`\n${next}`, start);
   assert.ok(start >= 0 && end > start);
   const context = vm.createContext(mocks);
+  if(name==='pollJobResult'){
+    context.assertScope=()=>{};context.activeProgressScope='org';
+    for(const [first,after] of [['async function readJob(', 'async function pollJobResult('],['function uploadCredentials(', 'async function postReservedJSON(']])
+      vm.runInContext(mainSource.slice(mainSource.indexOf(first),mainSource.indexOf(after)),context);
+  }
   vm.runInContext(`${mainSource.slice(start, end)}\nthis.run = ${name};`, context);
   return context.run;
 }
@@ -102,7 +107,7 @@ test('401 en polling renueva credenciales y acusa solo después de guardar el mi
     JOB_POLL_INTERVAL_MS:1,JOB_POLL_MAX_ATTEMPTS:3,DEFAULT_TIMEOUT_MS:1,BACKEND_URL:'test',store:{get:()=>token},
     sleep:async()=>{},mainLog:()=>{},queueStepForJob,analysisProgress:progress,emitToRenderer:()=>{},progressScope:()=> 'org',
     refreshSessionTokens:async()=>{token='nuevo';return {email:'test',organizationId:'org'};},
-    axios:{get:async(url,{params})=>{assert.equal(url,'test/job/one');tokens.push(params.sessionId);if(tokens.length===1)throw Object.assign(Error('401'),{response:{status:401}});return {data:{status:'done',result:{analysis:'ok'}}};},
+    axios:{get:async(url,{headers})=>{assert.equal(url,'test/job/one');tokens.push(headers.Authorization.slice(7));if(tokens.length===1)throw Object.assign(Error('401'),{response:{status:401}});return {data:{status:'done',result:{analysis:'ok'}}};},
       post:async(url)=>{assert.equal(url,'test/job/one/ack');assert.equal(progress.get('org','q').analysisResult.raw.analysis,'ok');throw Error('acuse perdido');}}
   });
   assert.equal((await poll('one',{scope:'org',queueId:'q'})).analysis,'ok');assert.deepEqual(tokens,['viejo','nuevo']);
