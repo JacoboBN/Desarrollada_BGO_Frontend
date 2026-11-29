@@ -20,8 +20,13 @@ Aplicación de escritorio Electron para gestionar facturas y albaranes con Googl
 
 En la rama de pruebas, el envío documental reutiliza la clave de cada elemento de
 la cola (`queueId`) incluso si se pierde la respuesta HTTP. Cada reintento abre
-de nuevo el archivo; no se reutiliza un multipart consumido. La deduplicación
-requiere la versión del backend con `DOCUMENT_PROTECTED=1` y migración 007.
+de nuevo el archivo; no se reutiliza un multipart consumido. La reserva y el spool usan la
+migración 007; los reintentos de análisis normal usan la 008. Todas las subidas envían el token
+de acceso por cabecera `Authorization: Bearer`, nunca como campo multipart. Un `401` previo a la
+recepción permite renovar una vez y reabrir el archivo sin cambiar la reserva ni la selección.
+El envío a Drive sin reserva no se repite automáticamente tras una respuesta incierta.
+Actualizar cliente y backend coordinadamente: el backend nuevo rechaza con `401` los instaladores
+antiguos, y el cliente nuevo no vuelve al protocolo antiguo. El runtime Electron no se ha actualizado.
 Para staging establecer `BACKEND_URL` explícitamente y usar un perfil y Drive de pruebas.
 
 - Node.js/npm.
@@ -219,7 +224,7 @@ La aplicación usa, entre otras:
 - electron-store
 - electron-log
 
-`main.js` usa `require('form-data')` para las subidas multipart. La librería está declarada como dependencia directa en `package.json` y bloqueada en `package-lock.json`.
+`lib/submitDocument.js` comparte el transporte multipart entre las subidas. `form-data` sigue siendo dependencia directa y bloqueada.
 
 Revisar periódicamente:
 

@@ -6,7 +6,7 @@ const log = require('electron-log');
 const path = require('path');
 const Store = require('electron-store');
 const axios = require('axios');
-const FormData = require('form-data');
+const submitDocument = require('./lib/submitDocument');
 const fs = require('fs');
 const crypto = require('crypto');
 const { createAnalysisProgress, progressScope, queueStepForJob } = require('./lib/analysisProgress');
@@ -86,6 +86,7 @@ const JOB_POLL_MAX_ATTEMPTS = 900;   // máx ~30 minutos
 
 // Cancelación de items de cola desde el renderer
 const pendingCancellations = new Set(); // queueId → pendiente de cancelar
+const sendingReservedFiles = new Map(); // scoped selection -> AbortController during HTTP upload
 const activeJobsByQueueId = new Map();  // queueId → { jobId }
 
 const ANALYZE_ENDPOINTS = {
@@ -1404,7 +1405,8 @@ async function analyzeFileWithBackendIA(filePath, mimeType = '', originalName = 
     const fileEndpoint = getAnalyzeEndpoint(docType);
     const directResponse = p.reservedDrive
       ? await postReservedJSON('/analyze/document/auto/reserved', { ...fields, driveId:p.sourceDriveFileId, targetFolderId:p.sourceDriveFromFolderId, queueId }, scope)
-      : await require('./lib/submitDocument')({url:fileEndpoint,fields,filePath,mimeType,originalName,queueId});
+      : await submitDocument({url:fileEndpoint,fields,filePath,mimeType,originalName,queueId,
+        retryUncertain:true, ...uploadCredentials(scope, sessionId)});
     if (p.reservedDrive && !directResponse?.data?.job_id) throw new Error('No se confirmó el job; se conserva el ID de Drive');
 
     // Flujo asíncrono (nuevo): el backend devuelve { job_id } inmediatamente
@@ -1418,10 +1420,10 @@ async function analyzeFileWithBackendIA(filePath, mimeType = '', originalName = 
         activeJobsByQueueId.set(queueId, { jobId: directResponse.data.job_id });
         if (scope) analysisProgress.save(scope, queueId, { jobId: directResponse.data.job_id });
         if (pendingCancellations.has(queueId)) {
-          await axios.post(`${BACKEND_URL}/job/${directResponse.data.job_id}/cancel`, { sessionId }, { timeout: 10000 });
+          await axios.post(`${BACKEND_URL}/job/${directResponse.data.job_id}/cancel`, { sessionId:store.get('sessionId') }, { timeout: 10000 });
         }
       }
-      const jobResult = await pollJobResult(directResponse.data.job_id, { sessionId, queueId, scope });
+      const jobResult = await pollJobResult(directResponse.data.job_id, { sessionId:store.get('sessionId'), queueId, scope });
       mainLog('info', 'analyzeFileWithBackendIA:job-done', {
         jobId: directResponse.data.job_id,
         hasAnalysis: Boolean(jobResult?.analysis)
@@ -1494,7 +1496,7 @@ function setStoredAuth({ sessionId, refreshToken } = {}, purpose = 'primary') {
   });
 }
 
-async function refreshSessionTokens(purpose = 'primary') {
+async function refreshSessionTokens(purpose = 'primary', validate = null) {
   const { sessionId, refreshToken } = getStoredAuth(purpose);
   if (!sessionId) {
     return null;
@@ -1514,6 +1516,7 @@ async function refreshSessionTokens(purpose = 'primary') {
   });
 
   const nextSessionId = response?.data?.sessionId;
+  if (validate) validate(response.data);
   const nextRefreshToken = response?.data?.refreshToken;
   if (nextSessionId || nextRefreshToken) {
     setStoredAuth({
@@ -1867,24 +1870,8 @@ async function persistInvoiceComparisonStatus({ invoiceId = null, driveFileId = 
 }
 
 async function uploadLocalFileToDrive(sessionId, filePath, targetFolderId) {
-  const formData = new FormData();
-  formData.append('sessionId', sessionId);
-  if (targetFolderId) {
-    formData.append('targetFolderId', targetFolderId);
-  }
-  formData.append('file', fs.createReadStream(filePath));
-
-  const response = await postWithRetry(`${BACKEND_URL}/drive/upload`, formData, {
-    timeout: DRIVE_UPLOAD_TIMEOUT_MS,
-    retries: 2,
-    axiosOptions: {
-      headers: {
-        ...formData.getHeaders()
-      },
-      maxContentLength: Infinity,
-      maxBodyLength: Infinity
-    }
-  });
+  const response = await submitDocument({url:`${BACKEND_URL}/drive/upload`,filePath,
+    fields:{targetFolderId},timeout:DRIVE_UPLOAD_TIMEOUT_MS,...uploadCredentials(activeProgressScope,sessionId)});
 
   return response.data;
 }
@@ -2062,6 +2049,24 @@ ipcMain.handle('recover-pending',async (_,s,ids)=>{
 });
 function issueFiles(s,paths,folders) { assertScope(s); return fileAuthority.issue(s,paths,folders,()=>assertScope(s)); }
 ipcMain.handle('accept-native-drop',(_,paths)=>{ if(!Array.isArray(paths)||paths.length>20000||!paths.every(p=>typeof p==='string' && path.isAbsolute(p))) throw Error('Selecci\u00f3n no autorizada'); return issueFiles(activeProgressScope,paths,true); });
+
+function uploadCredentials(scope, initial) {
+  let pinned = initial;
+  const getToken = () => {
+    if (scope) assertScope(scope);
+    const current = store.get('sessionId');
+    if (!current || (!scope && current !== pinned)) throw Error('La cuenta cambió durante la subida');
+    return current;
+  };
+  return { getToken, renew: async rejected => {
+    if (getToken() !== rejected) return; // same scoped account already refreshed
+    const next = await refreshSessionTokens('primary', info => {
+      if (getToken() !== rejected || !info?.sessionId || (scope && progressScope(BACKEND_URL,info.organizationId,info.email)!==scope))
+        throw Error('Reautentica la misma cuenta para reanudar');
+    });
+    pinned = next.sessionId;
+  }};
+}
 
 async function postReservedJSON(route, body, scope) {
   const request=()=>{
@@ -2372,6 +2377,11 @@ ipcMain.handle('upload-file', async (event, filePath, targetFolderId = null, sel
     auth();
     const saved = analysisProgress.get(scope, queueId);
     if (!saved || !validId(queueId) || fileAuthority.grant(scope,queueId,filePath).hash !== selection.fileSha256) throw new Error('Selección no guardada; no se inició la subida');
+    const sendingKey = `${scope}:${queueId}`;
+    if (sendingReservedFiles.has(sendingKey)) throw Error('La misma selección ya se está subiendo');
+    const controller = new AbortController();
+    if (pendingCancellations.has(queueId) || saved.status==='Cancelado') throw Error('Subida cancelada');
+    sendingReservedFiles.set(sendingKey,controller);
     const json = async (route, ref = {}) => (await postReservedJSON(route, ref, scope)).data;
     try {
       return await require('./lib/recoverUpload').recoverUpload({ saved,
@@ -2379,19 +2389,18 @@ ipcMain.handle('upload-file', async (event, filePath, targetFolderId = null, sel
         reserve: async () => (await json('/drive/reserve')).driveId,
         lookup: async ({ driveId, fileSha256 }) => (await json('/drive/reserved/status', { driveId, fileSha256, queueId, targetFolderId })).file,
         send: async ({ driveId, fileSha256 }) => {
-          const form = new FormData();
-          for (const [key,value] of Object.entries({ driveId, fileSha256, queueId, targetFolderId, sessionId: auth() })) form.append(key,value);
           return fileAuthority.snapshot(scope,queueId,filePath, async safePath => {
-          assertScope(scope); const input = fs.createReadStream(safePath);
-          try {
-            form.append('file',input,{filename:saved.fileName,contentType:selection.mimeType});
-            return (await axios.post(`${BACKEND_URL}/drive/reserved/upload`,form,{ headers:form.getHeaders(),timeout:DRIVE_UPLOAD_TIMEOUT_MS,maxBodyLength:Infinity })).data.file;
-          } finally { input.destroy(); }
+            return (await submitDocument({url:`${BACKEND_URL}/drive/reserved/upload`,filePath:safePath,
+              fields:{driveId,fileSha256,targetFolderId}, queueId, originalName:saved.fileName,
+              mimeType:selection.mimeType, timeout:DRIVE_UPLOAD_TIMEOUT_MS, signal:controller.signal, ...uploadCredentials(scope,auth())})).data.file;
           });
         },
         save: patch => analysisProgress.save(scope,queueId,patch)
       });
-    } catch (e) { throw new Error(`Subida pendiente de confirmar (${e.response?.data?.error || e.code || e.message}). Reanuda la misma selección, no la vuelvas a añadir.`); }
+    } catch (e) {
+      if (controller.signal.aborted) throw Error('Subida cancelada');
+      throw new Error(`Subida pendiente de confirmar (${e.response?.data?.error || e.code || e.message}). Reanuda la misma selección, no la vuelvas a añadir.`);
+    } finally { sendingReservedFiles.delete(sendingKey); }
   }
   throw Error('Se requiere un archivo autorizado de la cola');
 });
@@ -2883,6 +2892,7 @@ async function getOrCreateAlbaranesNoProcesadoFolder(sessionId) {
 ipcMain.on('cancel-queue-item', async (event, queueId) => {
   if (!security.trusted(event,mainWindow) || !validId(queueId) || (!activeJobsByQueueId.has(queueId) && !(activeProgressScope && analysisProgress.get(activeProgressScope,queueId)))) return;
   pendingCancellations.add(queueId);
+  sendingReservedFiles.get(`${activeProgressScope}:${queueId}`)?.abort();
   mainLog('info', 'cancel-queue-item:received', { queueId });
 
   const info = activeJobsByQueueId.get(queueId);
