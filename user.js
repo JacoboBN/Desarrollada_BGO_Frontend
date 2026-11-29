@@ -1,14 +1,12 @@
-const { ipcRenderer } = require('electron');
-const fs = require('fs');
-const path = require('path');
-const { TERMINAL_STATUSES } = require('./lib/analysisProgress');
+const api = window.driveShare;
+const TERMINAL_STATUSES = new Set(['Completado', 'Error', 'Cancelado']);
 let progressScope = null;
 let progressWriteTail = Promise.resolve();
 
 function saveQueueProgress(queueId, patch) {
   if (!progressScope) return Promise.resolve();
   const scope = progressScope;
-  progressWriteTail = progressWriteTail.then(() => ipcRenderer.invoke('analysis-progress-save', scope, queueId, patch));
+  progressWriteTail = progressWriteTail.then(() => api['analysis-progress-save'](scope, queueId, patch));
   // Conservar el rechazo para detener el lote antes del siguiente documento.
   progressWriteTail.catch(error => showStatus('No se pudo guardar el progreso de la cola.', 'error', error.message));
   return progressWriteTail;
@@ -25,10 +23,10 @@ function restoreQueueProgress(saved) {
   const pending = [];
   for (const item of saved.items) {
     uploadQueue.set(item.queueId, {
-      fileName: item.fileName, status: TERMINAL_STATUSES.has(item.status) ? item.status : 'En cola',
+      fileName: item.fileName, needsLocal:item.needsLocal, status: item.needsLocal ? 'Pendiente de archivo' : item.retryRemote ? 'Pendiente de reanudar' : TERMINAL_STATUSES.has(item.status) ? item.status : 'En cola',
       error: item.error || null, steps: DEFAULT_QUEUE_STEPS
     });
-    if (!TERMINAL_STATUSES.has(item.status) && item.filePath) pending.push(item);
+    if (!item.needsLocal && !item.retryRemote && !TERMINAL_STATUSES.has(item.status) && item.filePath) pending.push(item);
   }
   renderQueue();
   if (pending.length) {
@@ -43,15 +41,15 @@ function restoreQueueProgress(saved) {
 const {
   cleanAlbaranDisplayId,
   normalizeAlbaranNumberForMatch: normalizeAlbaranId
-} = require('./lib/albaranNumbers');
+} = window.driveAlbaranes;
 const {
   getMissingExpectedAlbaranes,
   areAllExpectedAlbaranesReady: areExpectedAlbaranesReady
-} = require('./lib/documentOrder');
+} = window.driveOrder;
 const {
   buildQualityPayload,
   evaluateDocumentExtractionQuality
-} = require('./lib/documentQuality');
+} = window.driveQuality;
 
 // Elementos del DOM
 const loginSection = document.getElementById('login-section');
@@ -237,7 +235,7 @@ function renderUpdaterStatus(payload = {}) {
 
 async function refreshUpdaterStatus() {
   try {
-    const status = await ipcRenderer.invoke('updater-get-status');
+    const status = await api['updater-get-status']();
     renderUpdaterStatus(status);
   } catch (error) {
     renderUpdaterStatus({
@@ -253,7 +251,7 @@ if (updaterCheckBtn) {
     try {
       updaterCheckBtn.disabled = true;
       renderUpdaterStatus({ status: 'checking', message: 'Buscando actualizaciones...', progress: null });
-      await ipcRenderer.invoke('updater-check-now');
+      await api['updater-check-now']();
     } catch (error) {
       showStatus(`Error al buscar actualizaciones: ${error?.message || error}`, 'error');
     } finally {
@@ -267,7 +265,7 @@ if (updaterInstallBtn) {
     try {
       updaterInstallBtn.disabled = true;
       showStatus('Reiniciando para instalar la actualización...', 'loading');
-      await ipcRenderer.invoke('updater-install-now');
+      await api['updater-install-now']();
     } catch (error) {
       showStatus(`No se pudo iniciar la instalación: ${error?.message || error}`, 'error');
       updaterInstallBtn.disabled = false;
@@ -292,7 +290,7 @@ function normalizeQueueStep(step) {
 
 function canQueueItemBeSelectedForBulkCancel(item) {
   if (!item) return false;
-  return ['En cola', 'Subiendo', 'Analizando'].includes(item.status);
+  return ['En cola', 'Subiendo', 'Analizando', 'Pendiente de archivo'].includes(item.status);
 }
 
 function canQueueItemBeCancelled(item) {
@@ -456,7 +454,7 @@ async function sendMissingAlbaranesAlertForPendingFactura({
     </div>
   `;
 
-  await ipcRenderer.invoke('send-email', {
+  await api['send-email']({
     to: recipientEmail,
     subject,
     text,
@@ -486,12 +484,12 @@ async function comparePendingFacturasIfReady() {
       const expectedAlbaranes = extractExpectedAlbaranesFromFactura(analysisText);
       if (expectedAlbaranes.length) {
         const informesNoComparado = await getOrCreateInformesNoComparadoFolder('Albaranes');
-        const listed = await ipcRenderer.invoke('list-contents', informesNoComparado.id);
+        const listed = await api['list-contents'](informesNoComparado.id);
         const files = (listed?.files || []).filter(file => file.mimeType !== 'application/vnd.google-apps.folder');
 
         const missing = getMissingExpectedAlbaranes(expectedAlbaranes, files);
         if (missing.length) {
-          await ipcRenderer.invoke('set-invoice-comparison-status', {
+          await api['set-invoice-comparison-status']({
             driveFileId: item?.uploadedFileId || null,
             status: 'pending',
             result: { expectedAlbaranes, missingAlbaranes: missing, source: 'manual-upload' }
@@ -520,14 +518,14 @@ async function comparePendingFacturasIfReady() {
       }
 
       updateQueueStep(queueId, 'Comparando');
-      const compareResult = await ipcRenderer.invoke('compare-factura-albaranes', {
+      const compareResult = await api['compare-factura-albaranes']({
         facturaAnalysisText: analysisText,
         rootFolderName: parentFolderName,
         compareMode: 'totales'
       });
 
       if (!areAllExpectedAlbaranesReady(compareResult)) {
-        await ipcRenderer.invoke('set-invoice-comparison-status', {
+        await api['set-invoice-comparison-status']({
           driveFileId: item?.uploadedFileId || null,
           status: compareResult?.needsReview ? 'review' : 'pending',
           result: compareResult
@@ -563,7 +561,7 @@ async function comparePendingFacturasIfReady() {
         continue;
       }
 
-      await ipcRenderer.invoke('set-invoice-comparison-status', {
+      await api['set-invoice-comparison-status']({
         driveFileId: item?.uploadedFileId || null,
         status: compareResult?.ok ? 'matched' : 'mismatch',
         result: compareResult
@@ -584,7 +582,7 @@ async function comparePendingFacturasIfReady() {
         'No disponible'
       );
 
-      await ipcRenderer.invoke('send-email', {
+      await api['send-email']({
         to: recipientEmail,
         subject: compareResult?.ok
           ? `✅ ${item?.fileName || 'Factura'} validada (${facturaRef})`
@@ -628,9 +626,7 @@ async function comparePendingFacturasIfReady() {
       const shouldMoveFactura = compareResult?.ok
         || (Array.isArray(compareResult?.matchedAlbaranes) && compareResult.matchedAlbaranes.length > 0);
       if (shouldMoveFactura && item?.uploadedFileId && pending?.documentosFolderId) {
-        await ipcRenderer.invoke(
-          'move-file',
-          item.uploadedFileId,
+        await api['move-file'](item.uploadedFileId,
           [pending.documentosFolderId],
           pending?.noComparadoFolderId ? [pending.noComparadoFolderId] : []
         );
@@ -809,7 +805,7 @@ window.addEventListener('unhandledrejection', (event) => {
 });
 
 function guessMimeTypeFromPath(filePath = '') {
-  const ext = (path.extname(filePath || '') || '').toLowerCase();
+  const ext = ((pathBasename(filePath).match(/\.[^.]+$/) || [''])[0] || '').toLowerCase();
   const mimeByExt = {
     '.pdf': 'application/pdf',
     '.jpg': 'image/jpeg',
@@ -823,67 +819,6 @@ function guessMimeTypeFromPath(filePath = '') {
   return mimeByExt[ext] || '';
 }
 
-function isAllowedUploadExtension(filePath = '') {
-  const ext = (path.extname(filePath || '') || '').toLowerCase();
-  return ['.pdf', '.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff', '.txt'].includes(ext);
-}
-
-function expandPathsRecursively(inputPaths = []) {
-  const resolvedFiles = [];
-  const pending = Array.isArray(inputPaths) ? [...inputPaths] : [];
-
-  while (pending.length > 0) {
-    const current = pending.shift();
-    if (!current) continue;
-
-    let stat;
-    try {
-      stat = fs.statSync(current);
-    } catch {
-      continue;
-    }
-
-    if (stat.isDirectory()) {
-      let entries = [];
-      try {
-        entries = fs.readdirSync(current, { withFileTypes: true });
-      } catch {
-        entries = [];
-      }
-
-      entries.forEach((entry) => {
-        const childPath = path.join(current, entry.name);
-        pending.push(childPath);
-      });
-      continue;
-    }
-
-    if (stat.isFile() && isAllowedUploadExtension(current)) {
-      resolvedFiles.push(current);
-    }
-  }
-
-  return [...new Set(resolvedFiles)];
-}
-
-async function invokeAnalyzeFileWithFallback(filePath, mimeType, originalName, docType, postProcess = null) {
-  uiLog('log', 'invokeAnalyzeFileWithFallback:start', {
-    filePath,
-    mimeType,
-    originalName,
-    docType
-  });
-  try {
-    const result = await ipcRenderer.invoke('analyze-file', filePath, mimeType, originalName, docType, postProcess);
-    uiLog('log', 'invokeAnalyzeFileWithFallback:ok', { docType, hasAnalysis: Boolean(result?.analysis) });
-    return result;
-  } catch (error) {
-    uiLog('warn', 'invokeAnalyzeFileWithFallback:error', { error: serializeUiError(error) });
-    // SOLICITUD CLIENTE: prohibido fallback OCR. Solo IA.
-    throw error;
-  }
-}
-
 async function invokeAnalyzeFilesBatchWithFallback(items = [], docType = 'albaran') {
   const validItems = (Array.isArray(items) ? items : []).filter(item => item?.filePath);
   if (!validItems.length) return [];
@@ -893,45 +828,9 @@ async function invokeAnalyzeFilesBatchWithFallback(items = [], docType = 'albara
     items: validItems.length
   });
 
-  try {
-    const results = await ipcRenderer.invoke('analyze-files-batch', validItems, docType, progressScope);
-    if (Array.isArray(results) && results.length) {
-      uiLog('log', 'invokeAnalyzeFilesBatchWithFallback:ok', {
-        docType,
-        results: results.length
-      });
-      return results;
-    }
-    throw new Error('Batch IA sin resultados');
-  } catch (error) {
-    const message = String(error?.message || '');
-    // Un fallo del lote no autoriza a reenviar documentos cuyo job ya puede existir.
-    if (progressScope || !message.includes("No handler registered for 'analyze-files-batch'")) throw error;
-    if (!message.includes("No handler registered for 'analyze-files-batch'")) {
-      console.warn('Batch IA falló en renderer; fallback individual:', error);
-    }
-    uiLog('warn', 'invokeAnalyzeFilesBatchWithFallback:fallback-individual', {
-      docType,
-      error: serializeUiError(error)
-    });
-
-    const fallback = [];
-    for (const item of validItems) {
-      try {
-        const single = await invokeAnalyzeFileWithFallback(
-          item.filePath,
-          item.mimeType || '',
-          item.originalName || '',
-          docType,
-          item.postProcess || null
-        );
-        fallback.push({ success: true, analysis: single?.analysis || '', raw: single });
-      } catch (singleError) {
-        fallback.push({ success: false, analysis: '', error: singleError?.message || String(singleError) });
-      }
-    }
-    return fallback;
-  }
+  const results = await api['analyze-files-batch'](validItems,docType,progressScope);
+  if (!Array.isArray(results) || !results.length) throw Error('Batch IA sin resultados');
+  return results;
 }
 
 function sanitizeFileName(name) {
@@ -1120,7 +1019,7 @@ function getFacturaReferenceForEmail(analysisText, fallback = 'XX') {
     // fallback
   }
 
-  const fallbackBase = path.basename(String(fallback || 'XX'), path.extname(String(fallback || '')));
+  const fallbackBase = pathBasename(String(fallback || 'XX')).replace(/\.[^.]+$/, '');
   return sanitizeFileName(fallbackBase || 'XX');
 }
 
@@ -1494,7 +1393,7 @@ function evaluateCurrentDocumentExtractionQuality({ docType, analysisResult, ana
 
 async function sendDedupedEmail(payload = {}) {
   const recipientEmail = await getCurrentSessionEmail();
-  return ipcRenderer.invoke('send-deduped-email', { ...payload, to: recipientEmail });
+  return api['send-deduped-email']({ ...payload, to: recipientEmail });
 }
 
 async function sendExtractionQualityEmailIfNeeded({ item, detectedDocType, analysisResult, analysisText }) {
@@ -1795,9 +1694,7 @@ async function moveDatabaseComparisonDocuments(comparison = {}, folders = {}) {
 
   const invoiceDriveFileId = comparison.invoice?.driveFileId || comparison.driveFileId || null;
   if (invoiceDriveFileId && folders.facturasDocumentosFolderId && folders.facturasNoComparadoFolderId) {
-    await ipcRenderer.invoke(
-      'move-file',
-      invoiceDriveFileId,
+    await api['move-file'](invoiceDriveFileId,
       [folders.facturasDocumentosFolderId],
       [folders.facturasNoComparadoFolderId]
     );
@@ -1813,9 +1710,7 @@ async function moveDatabaseComparisonDocuments(comparison = {}, folders = {}) {
     if (!fileId || movedFileIds.has(fileId)) continue;
     movedFileIds.add(fileId);
     if (folders.albaranesDocumentosFolderId && folders.albaranesNoComparadoFolderId) {
-      await ipcRenderer.invoke(
-        'move-file',
-        fileId,
+      await api['move-file'](fileId,
         [folders.albaranesDocumentosFolderId],
         [folders.albaranesNoComparadoFolderId]
       );
@@ -1824,7 +1719,7 @@ async function moveDatabaseComparisonDocuments(comparison = {}, folders = {}) {
 }
 
 async function comparePendingInvoicesByDatabaseAndMove(folders = {}) {
-  const response = await ipcRenderer.invoke('compare-pending-invoices-database', { limit: 200 });
+  const response = await api['compare-pending-invoices-database']({ limit: 200 });
   const comparedItems = Array.isArray(response?.comparedItems) ? response.comparedItems : [];
   for (const comparison of comparedItems) {
     try {
@@ -1845,7 +1740,7 @@ async function compareSelectedInvoicesByDatabaseAndMove(invoiceIds = [], folders
   )];
   if (!uniqueInvoiceIds.length) return { total: 0, comparedItems: [] };
 
-  const response = await ipcRenderer.invoke('compare-selected-invoices-database', {
+  const response = await api['compare-selected-invoices-database']({
     invoiceIds: uniqueInvoiceIds
   });
   const comparedItems = Array.isArray(response?.comparedItems) ? response.comparedItems : [];
@@ -1993,7 +1888,7 @@ async function loadFoodProducts() {
   if (!foodProductsGrid) return;
   foodProductsGrid.innerHTML = '<div class="food-empty">Cargando productos...</div>';
   try {
-    const payload = await ipcRenderer.invoke('food-products-list', {
+    const payload = await api['food-products-list']({
       search: foodProductSearch?.value || '',
       categoryIds: foodOrderState.selectedCategoryId ? [foodOrderState.selectedCategoryId] : []
     });
@@ -2010,8 +1905,8 @@ async function loadFoodOrderView() {
   setFoodOrderPanelVisible(true);
   try {
     const [categoriesPayload, suppliersPayload] = await Promise.all([
-      ipcRenderer.invoke('food-categories-list'),
-      ipcRenderer.invoke('food-suppliers-list')
+      api['food-categories-list'](),
+      api['food-suppliers-list']()
     ]);
     foodOrderState.categories = categoriesPayload.categories || [];
     foodOrderState.suppliers = suppliersPayload.suppliers || [];
@@ -2161,7 +2056,7 @@ function renderFoodOrderEmails() {
 async function refreshFoodOrderStatus() {
   const orderId = foodOrderState.currentOrder?.order?.id;
   if (!orderId) return;
-  const payload = await ipcRenderer.invoke('food-order-status', { orderId });
+  const payload = await api['food-order-status']({ orderId });
   foodOrderState.currentOrder = payload;
   renderFoodOrderEmails();
 }
@@ -2172,7 +2067,7 @@ async function createFoodOrderDrafts() {
   try {
     foodCreateOrderBtn.disabled = true;
     foodCreateOrderBtn.textContent = 'Preparando...';
-    const payload = await ipcRenderer.invoke('food-order-create', {
+    const payload = await api['food-order-create']({
       items: selectedItems.map(({ product, quantity }) => ({ productId: product.id, quantity }))
     });
     foodOrderState.currentOrder = payload;
@@ -2210,7 +2105,7 @@ async function editFoodOrderEmail(email, card) {
     const submitButton = form.querySelector('button[type="submit"]');
     try {
       submitButton.disabled = true;
-      await ipcRenderer.invoke('food-order-email-update', {
+      await api['food-order-email-update']({
         emailId: email.id,
         toEmail: form.elements.toEmail.value,
         subject: form.elements.subject.value,
@@ -2231,7 +2126,7 @@ async function sendFoodOrderEmail(email, button) {
   try {
     button.disabled = true;
     button.textContent = 'Enviando...';
-    const payload = await ipcRenderer.invoke('food-order-email-send', { emailId: email.id });
+    const payload = await api['food-order-email-send']({ emailId: email.id });
     foodOrderState.currentOrder = payload;
     renderFoodOrderEmails();
     showStatus(`Email enviado a ${email.toEmail}.`, 'success');
@@ -2262,7 +2157,7 @@ if (foodSupplierForm) {
   foodSupplierForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     try {
-      const supplier = await ipcRenderer.invoke('food-supplier-create', {
+      const supplier = await api['food-supplier-create']({
         name: document.getElementById('food-supplier-name').value,
         email: document.getElementById('food-supplier-email').value,
         orderEmail: document.getElementById('food-supplier-order-email').value,
@@ -2289,7 +2184,7 @@ if (foodProductForm) {
     event.preventDefault();
     try {
       const categoryIds = [...foodProductCategoryChecks.querySelectorAll('input:checked')].map((input) => input.value);
-      await ipcRenderer.invoke('food-product-create', {
+      await api['food-product-create']({
         name: document.getElementById('food-product-name').value,
         metric: document.getElementById('food-product-metric').value,
         supplierId: foodProductSupplier.value,
@@ -2435,7 +2330,7 @@ async function loadDatabaseView(tableName = null) {
   }
 
   try {
-    const payload = await ipcRenderer.invoke('get-database-view', tableName, databaseViewerState.limit);
+    const payload = await api['get-database-view'](tableName, databaseViewerState.limit);
     databaseViewerState.tables = payload.tables || [];
     databaseViewerState.selectedTable = payload.selectedTable || null;
     databaseViewerState.columns = payload.columns || [];
@@ -2465,7 +2360,7 @@ if (databaseRefreshBtn) {
 if (openUserManualBtn) {
   openUserManualBtn.addEventListener('click', async () => {
     try {
-      await ipcRenderer.invoke('open-user-manual');
+      await api['open-user-manual']();
     } catch (error) {
       showStatus(`No se pudo abrir el manual de usuario: ${error.message || error}`, 'error');
     }
@@ -2598,33 +2493,12 @@ function extractFacturaTotalFromAnalysis(analysisText) {
 }
 
 async function getCurrentSessionEmail() {
-  const info = await ipcRenderer.invoke('get-user-info');
+  const info = await api['get-user-info']();
   const email = info?.email || null;
   if (!email) {
     throw new Error('No se pudo obtener el email del usuario en sesión');
   }
   return email;
-}
-
-async function uploadGeneratedTxtFiles(targetFolderId, analysisText, sourceFileName = null) {
-  if (!targetFolderId) return;
-  const payload = buildTxtFilesFromAnalysis(analysisText, sourceFileName);
-  if (!payload || !payload.files.length) return;
-
-  const tempDir = path.join(require('os').tmpdir(), 'ia-json');
-  fs.mkdirSync(tempDir, { recursive: true });
-
-  for (const file of payload.files) {
-    const safeName = sanitizeFileName(file.name);
-    const tempPath = path.join(tempDir, safeName);
-    fs.writeFileSync(tempPath, file.content || '', 'utf8');
-
-    try {
-      await ipcRenderer.invoke('upload-file', tempPath, targetFolderId);
-    } finally {
-      try { fs.unlinkSync(tempPath); } catch (e) {}
-    }
-  }
 }
 
 function showSection(sectionName) {
@@ -2653,13 +2527,13 @@ function setBillingEmailLabel(email) {
 async function ensureBillingSetup(info, { forceSetup = false } = {}) {
   const driveEmail = info?.email || 'este email';
   uiLog('log', 'ensureBillingSetup:start', { driveEmail, forceSetup });
-  const billingConfig = await ipcRenderer.invoke('get-billing-config');
+  const billingConfig = await api['get-billing-config']();
 
   if (billingConfig?.configured && !forceSetup) {
     uiLog('log', 'ensureBillingSetup:already-configured', billingConfig);
     setBillingEmailLabel(billingConfig.email || null);
     // Solicitud cliente: monitor automático desactivado.
-    // await ipcRenderer.invoke('start-billing-monitor');
+    // await api['start-billing-monitor']();
     return billingConfig;
   }
 
@@ -2693,11 +2567,11 @@ async function ensureBillingSetup(info, { forceSetup = false } = {}) {
         try {
           billingSameBtn.disabled = true;
           showStatus('Guardando email de facturas...', 'loading');
-          const result = await ipcRenderer.invoke('set-billing-email-same');
+          const result = await api['set-billing-email-same']();
           uiLog('log', 'ensureBillingSetup:set-billing-email-same:ok', result);
           setBillingEmailLabel(result?.email || driveEmail || null);
           // Solicitud cliente: monitor automático desactivado.
-          // await ipcRenderer.invoke('start-billing-monitor');
+          // await api['start-billing-monitor']();
           showStatus('Email de facturas configurado.', 'success');
           finish(result || { configured: true, mode: 'same', email: driveEmail });
         } catch (error) {
@@ -2721,12 +2595,12 @@ async function ensureBillingSetup(info, { forceSetup = false } = {}) {
         try {
           billingLoginBtn.disabled = true;
           showStatus('Inicia sesión con el email que recibirá facturas...', 'loading');
-          const billingUser = await ipcRenderer.invoke('google-login', false, 'billing');
+          const billingUser = await api['google-login'](false, 'billing');
           const billingEmail = billingUser?.email || null;
           uiLog('log', 'ensureBillingSetup:billing-login:ok', { billingEmail });
           setBillingEmailLabel(billingEmail);
           // Solicitud cliente: monitor automático desactivado.
-          // await ipcRenderer.invoke('start-billing-monitor');
+          // await api['start-billing-monitor']();
           showStatus('Email de facturas alternativo configurado.', 'success');
           finish({ configured: true, mode: 'separate', email: billingEmail });
         } catch (error) {
@@ -2750,7 +2624,7 @@ loginBtn.addEventListener('click', async () => {
     loginBtn.disabled = true;
     showStatus('Se abrirá tu navegador para iniciar sesión con Google. Autoriza la app y vuelve aquí.', 'loading');
 
-    await ipcRenderer.invoke('google-login', false);
+    await api['google-login'](false);
     uiLog('log', 'login button:google-login:ok');
     await checkSession();
 
@@ -2767,7 +2641,7 @@ async function checkSession() {
   uiLog('log', 'checkSession:start');
   loginBtn.disabled = true;
   try {
-    const info = await ipcRenderer.invoke('analysis-progress-load');
+    const info = await api['analysis-progress-load']();
     if (!info) {
       uiLog('warn', 'checkSession:no-active-session');
       showSection('login');
@@ -2779,7 +2653,7 @@ async function checkSession() {
     try {
       toggleStartupOverlay(true, 'Comprobando carpetas estándar en Drive...');
       showStatus('Comprobando carpetas estándar en Drive...', 'loading');
-      await ipcRenderer.invoke('ensure-standard-folders');
+      await api['ensure-standard-folders']();
       uiLog('log', 'checkSession:ensure-standard-folders:ok');
       showStatus('Carpetas estándar verificadas en Drive.', 'success');
     } catch (folderError) {
@@ -2822,13 +2696,13 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
       ? preQueuedItems.map(item => item.filePath)
       : ((Array.isArray(selectedFilePaths) && selectedFilePaths.length > 0)
         ? selectedFilePaths
-        : await ipcRenderer.invoke('select-file'));
+        : await api['select-file']());
     uiLog('log', 'uploadFilesToFolder:selected-files', { count: filePaths?.length || 0 });
 
     if (filePaths && filePaths.length > 0) {
       try {
         showStatus('Comprobando carpetas estándar en Drive...', 'loading');
-        await ipcRenderer.invoke('ensure-standard-folders');
+        await api['ensure-standard-folders']();
         showStatus('Carpetas estándar verificadas en Drive.', 'success');
       } catch (folderError) {
         showStatus(
@@ -2893,8 +2767,9 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
           const mimeType = guessMimeTypeFromPath(p);
           updateQueueStep(queueId, 'Comprobando duplicado');
           showStatus(`Comprobando si ${fileName} ya fue procesado...`, 'loading');
-          const fileHashMeta = recovered?.uploadRef || await ipcRenderer.invoke('calculate-file-hash', p, fileName, mimeType);
-          const duplicateCheck = !recovered?.uploadRef && await ipcRenderer.invoke('check-duplicate-file', fileHashMeta);
+          await progressWriteTail;
+          const fileHashMeta = recovered?.uploadRef || await api['calculate-file-hash'](p, fileName, mimeType,queueId);
+          const duplicateCheck = !recovered?.uploadRef && await api['check-duplicate-file'](fileHashMeta);
           if (duplicateCheck?.duplicate) {
             const shouldProcessAgain = await showDuplicateProcessedConfirm(fileName, duplicateCheck);
             if (!shouldProcessAgain) {
@@ -2907,7 +2782,8 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
           updateQueueStep(queueId, 'Subiendo');
           showStatus(`Subiendo ${fileName}...`, 'loading');
           await progressWriteTail;
-          const uploadResult = await ipcRenderer.invoke('upload-file', p, target.id, { scope: progressScope, queueId, mimeType, fileSha256:fileHashMeta.fileSha256, fileSize:fileHashMeta.fileSize });
+          const targetId = recovered?.uploadRef?.targetFolderId || target.id;
+          const uploadResult = await api['upload-file'](p, targetId, { scope: progressScope, queueId, mimeType, fileSha256:fileHashMeta.fileSha256, fileSize:fileHashMeta.fileSize });
           if (!uploadResult || !uploadResult.success) {
             throw new Error('Error al subir archivo');
           }
@@ -2917,14 +2793,14 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
             fileName,
             queueId,
             mimeType,
-            targetFolderId: target.id,
+            targetFolderId: targetId,
             fileSha256: fileHashMeta.fileSha256,
             fileSize: fileHashMeta.fileSize,
             reservedDrive: true,
             uploadResult,
             uploadedFileId: uploadResult?.file?.id || uploadResult?.fileId || uploadResult?.id
           });
-          await saveQueueProgress(queueId, { preparedItem: preparedItems[preparedItems.length - 1] });
+          // The main process already persisted the confirmed Drive response.
           updateQueueStep(queueId, 'Drive confirmado');
         } catch (error) {
           markQueueError(queueId, error.message || 'Error desconocido', true);
@@ -3037,7 +2913,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
             if (detectedDocType === 'factura') {
               try {
                 updateQueueStep(item.queueId, 'Comparando');
-                const comparison = await ipcRenderer.invoke('compare-invoice-database', {
+                const comparison = await api['compare-invoice-database']({
                   driveFileId: item.uploadedFileId || null
                 });
                 const result = comparison?.result || {};
@@ -3075,7 +2951,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
 
                 // Flujo TXT/Drive sustituido por la comparación anterior en BBDD.
                 updateQueueStep(item.queueId, 'Comparando');
-                const compareResult = await ipcRenderer.invoke('compare-factura-albaranes', {
+                const compareResult = await api['compare-factura-albaranes']({
                   facturaAnalysisText: analysisText,
                   rootFolderName: parentFolderName,
                   // SOLICITUD CLIENTE: forzar compare por totales.
@@ -3134,7 +3010,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                     //   ? compareIssues.map(issue => `<li>${escapeHtml(issue)}</li>`).join('')
                     //   : '<li>Sin detalle adicional</li>';
 
-                    await ipcRenderer.invoke('send-email', {
+                    await api['send-email']({
                       to: recipientEmail,
                       subject: `⚠️ ${item.fileName || 'Factura'} Incongruencias encontradas en factura ${facturaRef}`,
                       text: [
@@ -3214,7 +3090,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                       'No disponible'
                     );
                     const subjectOk = `✅ ${item.fileName || 'Factura'} Sin incongruencias en factura ${facturaRef}`;
-                    await ipcRenderer.invoke('send-email', {
+                    await api['send-email']({
                       to: recipientEmail,
                       subject: subjectOk,
                       text: [
@@ -3272,7 +3148,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                     const targetId = documentosFolder.id;
                     const removeId = noComparadoFolder?.id || target.id;
                     if (item.uploadedFileId) {
-                      await ipcRenderer.invoke('move-file', item.uploadedFileId, [targetId], removeId ? [removeId] : []);
+                      await api['move-file'](item.uploadedFileId, [targetId], removeId ? [removeId] : []);
                     }
                   }
                 }
@@ -3348,10 +3224,10 @@ async function scheduleUploadFlow(parentFolderName, selectedFilePaths = null, so
   const rawPaths = (Array.isArray(selectedFilePaths) && selectedFilePaths.length > 0)
     ? selectedFilePaths
     : (sourceMode === 'folder'
-      ? await ipcRenderer.invoke('select-folder')
-      : await ipcRenderer.invoke('select-file'));
+      ? await api['select-folder']()
+      : await api['select-file']());
 
-  const filePaths = expandPathsRecursively(rawPaths || []);
+  const filePaths = rawPaths || [];
 
   if (!filePaths || !filePaths.length) {
     showStatus('No se detectaron archivos válidos en la selección (carpeta o archivos).', 'error');
@@ -3419,7 +3295,7 @@ function renderSearchResults(items = [], query = '') {
     openFileBtn.addEventListener('click', () => {
       if (!item.id) return;
       const url = `https://drive.google.com/file/d/${item.id}/view`;
-      ipcRenderer.invoke('open-external', url);
+      api['open-external'](url);
     });
 
     const openFolderBtn = document.createElement('button');
@@ -3449,7 +3325,7 @@ async function performSearch(query) {
   }
 
   try {
-    const response = await ipcRenderer.invoke('search-drive-files', trimmed);
+    const response = await api['search-drive-files'](trimmed);
     const items = Array.isArray(response?.files) ? response.files : [];
     uiLog('log', 'performSearch:ok', { query: trimmed, results: items.length });
     renderSearchResults(items, trimmed);
@@ -3488,7 +3364,7 @@ if (createFolderBtn) {
     try {
       createFolderBtn.textContent = 'Creando...';
       createFolderBtn.disabled = true;
-      const res = await ipcRenderer.invoke('create-folder', name, null);
+      const res = await api['create-folder'](name, null);
       showStatus('Carpeta creada: ' + (res.folderName || res.folderId), 'success');
       createFolderNameInput.value = '';
       // Reload folder tree and current contents
@@ -3515,7 +3391,7 @@ if (shareBtn) {
       shareBtn.disabled = true;
       // compartir la carpeta actualmente seleccionada
       const folderToShare = currentFolderId || null;
-      await ipcRenderer.invoke('share-folder', emails, folderToShare);
+      await api['share-folder'](emails, folderToShare);
       showStatus('Carpeta compartida exitosamente', 'success');
       shareEmailsInput.value = '';
     } catch (err) {
@@ -3535,7 +3411,7 @@ let folderTreeData = null;
 async function loadFolderTree() {
   uiLog('log', 'loadFolderTree:start');
   try {
-    const res = await ipcRenderer.invoke('list-folders');
+    const res = await api['list-folders']();
     const folders = Array.isArray(res) ? res : (res.folders || []);
 
     // Build tree structure
@@ -3580,13 +3456,13 @@ async function loadFolderTree() {
 async function findFolderByName(targetName, rootOnly = false) {
   try {
     if (rootOnly) {
-      const res = await ipcRenderer.invoke('list-contents', null);
+      const res = await api['list-contents'](null);
       const items = res.files || [];
       return items.find(item => item.mimeType === 'application/vnd.google-apps.folder'
         && (item.name || '').toLowerCase() === targetName.toLowerCase()) || null;
     }
 
-    const res = await ipcRenderer.invoke('list-folders');
+    const res = await api['list-folders']();
     const folders = Array.isArray(res) ? res : (res.folders || []);
     return folders.find(f => (f.name || '').toLowerCase() === targetName.toLowerCase()) || null;
   } catch (err) {
@@ -3597,12 +3473,12 @@ async function findFolderByName(targetName, rootOnly = false) {
 
 async function getOrCreateNoProcesadoFolder(parentId) {
   try {
-    const res = await ipcRenderer.invoke('list-contents', parentId);
+    const res = await api['list-contents'](parentId);
     const folders = (res.files || []).filter(item => item.mimeType === 'application/vnd.google-apps.folder');
     let noProcesado = folders.find(folder => (folder.name || '').toLowerCase() === 'no procesado');
 
     if (!noProcesado) {
-      const created = await ipcRenderer.invoke('create-folder', 'No procesado', parentId);
+      const created = await api['create-folder']('No procesado', parentId);
       noProcesado = { id: created.folderId, name: created.folderName || 'No procesado' };
     }
 
@@ -3614,12 +3490,12 @@ async function getOrCreateNoProcesadoFolder(parentId) {
 }
 
 async function getOrCreateChildFolder(parentId, childName) {
-  const res = await ipcRenderer.invoke('list-contents', parentId);
+  const res = await api['list-contents'](parentId);
   const folders = (res.files || []).filter(item => item.mimeType === 'application/vnd.google-apps.folder');
   let target = folders.find(folder => (folder.name || '').toLowerCase() === childName.toLowerCase());
 
   if (!target) {
-    const created = await ipcRenderer.invoke('create-folder', childName, parentId);
+    const created = await api['create-folder'](childName, parentId);
     target = { id: created.folderId, name: created.folderName || childName };
   }
 
@@ -3629,7 +3505,7 @@ async function getOrCreateChildFolder(parentId, childName) {
 async function getOrCreateInformesNoComparadoFolder(parentFolderName) {
   let informesRoot = await findFolderByName('Informes - No tocar', true);
   if (!informesRoot) {
-    const createdInformesRoot = await ipcRenderer.invoke('create-folder', 'Informes - No tocar', null);
+    const createdInformesRoot = await api['create-folder']('Informes - No tocar', null);
     informesRoot = {
       id: createdInformesRoot.folderId,
       name: createdInformesRoot.folderName || 'Informes - No tocar'
@@ -3721,7 +3597,7 @@ async function loadFolderContents(folderId = null, pushToBreadcrumb = true, fold
   setDatabasePanelVisible(false);
   setFoodOrderPanelVisible(false);
   try {
-    const res = await ipcRenderer.invoke('list-contents', folderId);
+    const res = await api['list-contents'](folderId);
     const files = res.files || [];
     const folderIdUsed = res.folderId || folderId || null;
     currentFolderId = folderIdUsed;
@@ -3839,7 +3715,7 @@ async function loadFolderContents(folderId = null, pushToBreadcrumb = true, fold
             openBtn.textContent = 'Abrir';
             openBtn.addEventListener('click', () => {
               const url = `https://drive.google.com/file/d/${item.id}/view`;
-              ipcRenderer.invoke('open-external', url);
+              api['open-external'](url);
             });
             actions.appendChild(openBtn);
           }
@@ -3924,7 +3800,7 @@ async function showUploadSection(info) {
   document.getElementById('user-email').textContent = info.email;
   restoreQueueProgress(info);
   try {
-    const appVersion = await ipcRenderer.invoke('get-app-version');
+    const appVersion = await api['get-app-version']();
     if (appVersionEl) {
       appVersionEl.textContent = `Versión ${appVersion || '--'}`;
     }
@@ -3936,7 +3812,7 @@ async function showUploadSection(info) {
 
   await refreshUpdaterStatus();
 
-  const billingConfig = await ipcRenderer.invoke('get-billing-config');
+  const billingConfig = await api['get-billing-config']();
   setBillingEmailLabel(billingConfig?.email || null);
 
   // Load the full folder tree
@@ -4001,14 +3877,6 @@ function pathBasename(p) {
   try { return p.split(/[\\/]/).pop(); } catch (e) { return p; }
 }
 
-function extractFilePathsFromDataTransfer(dataTransfer) {
-  if (!dataTransfer || !dataTransfer.files) return [];
-  const rawPaths = Array.from(dataTransfer.files)
-    .map(file => file?.path)
-    .filter(Boolean);
-  return expandPathsRecursively(rawPaths);
-}
-
 function bindDropHandlers(element, onDrop) {
   if (!element) return;
   const preventDefaults = (event) => {
@@ -4034,11 +3902,10 @@ function bindDropHandlers(element, onDrop) {
     element.classList.remove('drag-over');
   });
 
-  element.addEventListener('drop', async (event) => {
-    preventDefaults(event);
+  api.onFilesDropped(async (target, droppedFilePaths) => {
+    if (target !== element.id) return;
     element.classList.remove('drag-over');
 
-    const droppedFilePaths = extractFilePathsFromDataTransfer(event.dataTransfer);
     if (!droppedFilePaths.length) {
       showStatus('No se detectaron archivos válidos para subir.', 'error');
       return;
@@ -4130,7 +3997,7 @@ function formatBytes(bytes) {
 
 async function chooseFolderForFile(filePath) {
   const name = pathBasename(filePath);
-  const folderId = await ipcRenderer.invoke('choose-folder', name);
+  const folderId = await api['choose-folder'](name);
   if (!folderId) throw new Error('Operación cancelada o sin selección');
   return folderId;
 }
@@ -4157,7 +4024,7 @@ logoutBtn.addEventListener('click', async () => {
   await progressWriteTail;
   if (confirm('¿Estás seguro de que quieres cerrar sesión?')) {
     uiLog('log', 'logout confirmed');
-    await ipcRenderer.invoke('logout');
+    await api['logout']();
   }
 });
 
@@ -4188,7 +4055,7 @@ function toggleStartupOverlay(isVisible, message) {
   startupOverlay.classList.toggle('active', Boolean(isVisible));
 }
 
-ipcRenderer.on('startup-status', (event, payload) => {
+api['on-startup-status']((payload) => {
   if (!startupStatusEl) return;
   const message = payload?.message || 'Estado de inicio: esperando...';
   uiLog('log', 'event:startup-status', { message });
@@ -4197,11 +4064,11 @@ ipcRenderer.on('startup-status', (event, payload) => {
   toggleStartupOverlay(false);
 });
 
-ipcRenderer.on('updater-status', (event, payload) => {
+api['on-updater-status']((payload) => {
   renderUpdaterStatus(payload || {});
 });
 
-ipcRenderer.on('queue-event', (event, payload) => {
+api['on-queue-event']((payload) => {
   if (!payload || !payload.id) return;
   if (payload.scope && payload.scope !== progressScope) return;
   uiLog('log', 'event:queue-event', {
@@ -4265,14 +4132,15 @@ function markQueueCancelled(id, message = 'Cancelado por el usuario') {
   selectedQueueIds.delete(id);
 
   // Señalar al proceso principal que cancele el job de IA si estaba en curso
-  try { ipcRenderer.send('cancel-queue-item', id); } catch (e) {}
+  try { api.cancelQueueItem(id); } catch (e) {}
 
   // Eliminar el archivo de Drive (No procesado) si fue subido y el proceso se canceló
   // antes de que el pipeline de IA lo procesara. Se usa el ID exacto del archivo (nunca
   // el nombre) para evitar borrar un archivo con el mismo nombre pero diferente.
   const driveFileId = queueFilePathMap.get(id);
   if (driveFileId) {
-    ipcRenderer.invoke('delete-drive-file', driveFileId).catch((e) => {
+    const scope = progressScope;
+    progressWriteTail.then(() => api['delete-drive-file'](scope, id)).catch((e) => {
       uiLog('error', 'markQueueCancelled:delete-drive-file:error', serializeUiError(e));
     });
   }
@@ -4356,7 +4224,25 @@ function requestCancelSelectedQueueItems() {
   showStatus(`${idsToCancel.length} archivo(s) cancelado(s).`, 'success');
 }
 
+const recoveryButton=document.getElementById('recover-pending');
+recoveryButton.addEventListener('click',async()=>{
+  const scope=progressScope; recoveryButton.disabled=true;
+  try {
+    const requested=[...uploadQueue].filter(([,i])=>i.needsLocal && !TERMINAL_STATUSES.has(i.status)).map(([id])=>id);
+    const {items,ignored}=await api['recover-pending'](scope,requested);
+    if(scope!==progressScope) return;
+    const ready=items.filter(row=>!row.needsLocal && !row.retryRemote && uploadQueue.has(row.queueId) && !canceledQueueIds.has(row.queueId));
+    for(const row of ready) { const item=uploadQueue.get(row.queueId); item.needsLocal=false; item.status='En cola'; }
+    renderQueue();
+    const waiting=[...uploadQueue.values()].filter(i=>i.needsLocal && !TERMINAL_STATUSES.has(i.status)).length;
+    showStatus(`${ready.length} trabajo(s) recuperado(s); ${waiting} pendiente(s). ${ignored} archivo(s) sin asignar.`, 'success');
+    if(ready.length) await enqueueUploadFlow(async()=>{ for(const row of ready) { await uploadFilesToFolder(row.parentFolderName,[row]); await progressWriteTail; } },{label:'Archivos recuperados'});
+  } catch(e) { showStatus('No se pudo recuperar la selección','error',e.message); }
+  finally { recoveryButton.disabled=false; }
+});
+
 function renderQueue() {
+  recoveryButton.hidden=![...uploadQueue.values()].some(i=>i.needsLocal && !TERMINAL_STATUSES.has(i.status));
   if (!queueList) return;
 
   const eligibleIds = Array.from(uploadQueue.entries())
@@ -4429,8 +4315,10 @@ function renderQueue() {
         try {
           await progressWriteTail;
           const scope = progressScope;
-          const saved = await ipcRenderer.invoke('analysis-progress-item', scope, id);
+          const saved = await api['analysis-progress-item'](scope, id);
           if (!saved || scope !== progressScope) throw new Error('Reautentica la misma cuenta');
+          if(saved.retryRemote) throw new Error('No se pudo verificar Drive. Reintenta cuando haya conexión.');
+          if(saved.needsLocal) { item.needsLocal=true; item.status='Pendiente de archivo'; renderQueue(); return; }
           updateQueueStep(id, 'En cola');
           await enqueueUploadFlow(() => uploadFilesToFolder(saved.parentFolderName, [saved]), {label:'Reanudar'});
         } catch(e) { showStatus('No se pudo reanudar', 'error', e.message); }
@@ -4523,7 +4411,7 @@ function renderQueue() {
   const allFinished = Array.from(uploadQueue.values()).every((item) => TERMINAL_QUEUE_STATUSES.has(item.status));
   if (allFinished && !queueCompletionNotified) {
     queueCompletionNotified = true;
-    ipcRenderer.invoke('notify-tasks-completed').catch((error) => {
+    api['notify-tasks-completed']().catch((error) => {
       uiLog('error', 'notify-tasks-completed:error', serializeUiError(error));
     });
   } else if (!allFinished) {

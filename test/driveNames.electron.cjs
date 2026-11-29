@@ -15,6 +15,11 @@ const child = { ...folder, id: 'folder-2', name: 'Subcarpeta <em>2026</em>', par
 const doc = { id: 'doc-1', name: `Factura <i>1</i> & "2".pdf`, mimeType: 'application/pdf', size: 20 };
 const opened = [];
 const visited = [];
+let recoveryRequests=0;
+ipcMain.handle('recover-pending',(_,scope,requested)=>{
+  assert.equal(scope,'recovery-test');assert.deepEqual(requested,['old-a','old-b']);recoveryRequests++;
+  return {items:[],ignored:1};
+});
 ipcMain.handle('analysis-progress-load', () => null);
 ipcMain.handle('list-folders', () => [folder, child]);
 ipcMain.handle('list-contents', (_, id) => {
@@ -25,7 +30,9 @@ ipcMain.handle('search-drive-files', () => ({ files: [{ ...doc, folderPath: fold
 ipcMain.handle('open-external', (_, url) => { opened.push(url); });
 
 async function checkUI({ folder, child, doc }) {
-  const assert = require('node:assert/strict');
+  const assert = {equal(a,b){if(a!==b) throw Error(`Expected ${b}, got ${a}`);},deepEqual(a,b){this.equal(JSON.stringify(a),JSON.stringify(b));}};
+  for(const k of ['require','process','Buffer','ipcRenderer']) assert.equal(typeof window[k],'undefined');
+  for(const k of ['invoke','send','on','accept-native-drop','ocr-document']) assert.equal(typeof driveShare[k],'undefined');
   const one = selector => document.querySelector(selector);
   const summary = () => one('#folder-summary h4');
   function literal(element, expected) {
@@ -70,14 +77,23 @@ async function checkUI({ folder, child, doc }) {
   actions[0].click();
   actions[1].click();
   await waitFor(() => summary().textContent === folder.name, 'open search parent');
+  const pending=['old-a','old-b'].map(queueId=>({queueId,fileName:queueId+'.pdf',needsLocal:true,status:'Subiendo'}));
+  restoreQueueProgress({scope:'recovery-test',items:pending});
+  const recover=one('#recover-pending');assert.equal(recover.hidden,false);recover.click();
+  await waitFor(()=>!recover.disabled,'recover button');
+  assert.equal(recover.hidden,false);assert.equal(uploadQueue.size,2);
+  assert.equal(one('#status').textContent.includes('2 pendiente(s)'),true);
 }
 
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false, webPreferences: { nodeIntegration: true, contextIsolation: false } });
+  const security=require('../lib/windowSecurity');
+  const win = new BrowserWindow({ show: false, webPreferences: security.preferences() });
+  security.protect(win);
   win.webContents.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_, cb) => cb({ cancel: true }));
   await win.loadFile(path.join(__dirname, '..', 'user.html'));
   await win.webContents.executeJavaScript(`(${checkUI.toString()})(${JSON.stringify({ folder, child, doc })})`);
   assert.deepEqual(visited, [null, folder.id, child.id, null, folder.id]);
+  assert.equal(recoveryRequests,1);
   assert.deepEqual(opened, Array(2).fill(`https://drive.google.com/file/d/${doc.id}/view`));
   console.log('PASS: literal Drive names, tree, tiles, counts, breadcrumbs, search and selection by ID');
   app.exit(0);

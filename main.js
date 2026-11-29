@@ -1,3 +1,5 @@
+const security = require('./lib/windowSecurity');
+const {createAuthority,validId} = require('./lib/fileAuthority');
 const { app, BrowserWindow, ipcMain, dialog, shell, Notification } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const log = require('electron-log');
@@ -144,6 +146,8 @@ ipcMain.handle = (channel, listener) => {
   mainLog('info', 'IPC handler:registered', { channel });
 
   return originalIpcMainHandle(channel, async (event, ...args) => {
+    if (!security.trusted(event,mainWindow)) throw Error('Emisor IPC no autorizado');
+    require('./lib/ipcContract').validate(channel,args);
     const startedAt = Date.now();
     mainLog('info', 'IPC call:start', {
       channel,
@@ -2044,6 +2048,20 @@ const store = new Store({
 });
 const analysisProgress = createAnalysisProgress(new Store({ name: 'analysis-progress' }));
 let activeProgressScope = null;
+const fileAuthority=createAuthority(new Store({name:'document-read-grants'}));
+function assertScope(s) { if(!s || s!==activeProgressScope || !store.get('sessionId')) throw Error('Cuenta o cola no autorizada'); }
+const queueAccess=require('./lib/queueAccess').createQueueAccess({progress:analysisProgress,authority:fileAuthority,assertScope,
+  lookup:async (s,{driveId,queueId,fileSha256,targetFolderId})=>(await postReservedJSON('/drive/reserved/status',{driveId,queueId,fileSha256,targetFolderId},s)).data.file});
+async function queueViews(s) { const items=[]; for(const row of analysisProgress.list(s)) items.push(await queueAccess.view(s,row)); return items; }
+let recovering=false;
+ipcMain.handle('recover-pending',async (_,s,ids)=>{
+  if(!Array.isArray(ids) || ids.length>20000 || !ids.every(validId)) throw Error('Selección inválida');
+  assertScope(s); if(recovering) throw Error('Espere a que termine la selecci\u00f3n'); recovering=true;
+  try { return await queueAccess.recover(s,async()=>{const r=await dialog.showOpenDialog(mainWindow,{title:'Recuperar archivos pendientes',properties:['openFile','multiSelections']});return r.canceled?[]:r.filePaths;},ids); }
+  finally { recovering=false; }
+});
+function issueFiles(s,paths,folders) { assertScope(s); return fileAuthority.issue(s,paths,folders,()=>assertScope(s)); }
+ipcMain.handle('accept-native-drop',(_,paths)=>{ if(!Array.isArray(paths)||paths.length>20000||!paths.every(p=>typeof p==='string' && path.isAbsolute(p))) throw Error('Selecci\u00f3n no autorizada'); return issueFiles(activeProgressScope,paths,true); });
 
 async function postReservedJSON(route, body, scope) {
   const request=()=>{
@@ -2059,6 +2077,7 @@ async function postReservedJSON(route, body, scope) {
 }
 
 ipcMain.handle('analysis-progress-load', async () => {
+  fileAuthority.clear();
   activeProgressScope = null;
   try {
     const info = await refreshSessionTokens('primary');
@@ -2067,7 +2086,7 @@ ipcMain.handle('analysis-progress-load', async () => {
     return {
       email: info.email,
       scope: activeProgressScope,
-      items: analysisProgress.list(activeProgressScope)
+      items: await queueViews(activeProgressScope)
     };
   } catch (error) {
     if (error?.response?.status !== 401) throw error;
@@ -2080,11 +2099,11 @@ ipcMain.handle('analysis-progress-save', async (event, scope, queueId, patch) =>
   if (!store.get('sessionId') || !scope || scope !== activeProgressScope) {
     throw new Error('La sesión de la cola ha cambiado');
   }
-  return analysisProgress.save(scope, queueId, patch);
+  return queueAccess.save(scope,queueId,patch);
 });
 ipcMain.handle('analysis-progress-item', async (event, scope, queueId) => {
   if (!scope || scope !== activeProgressScope || !store.get('sessionId')) throw new Error('Sesión de cola inválida');
-  return analysisProgress.get(scope,queueId);
+  return queueAccess.view(scope,analysisProgress.get(scope,queueId));
 });
 let mainWindow;
 let billingMonitorInterval = null;
@@ -2112,14 +2131,14 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 900,
     height: 700,
-    webPreferences: {
-      nodeIntegration: true,
-      contextIsolation: false
-    },
+    webPreferences: security.preferences(),
     icon: path.join(__dirname, 'assets/icon.png')
   });
 
-  mainWindow.loadFile('user.html');
+  security.protect(mainWindow);
+  mainWindow.webContents.session.setPermissionRequestHandler((_,__,callback)=>callback(false));
+  mainWindow.webContents.session.setPermissionCheckHandler(()=>false);
+  mainWindow.loadFile(path.join(__dirname,'user.html'));
 
   mainWindow.webContents.once('did-finish-load', () => {
     if (windowReadyResolve) {
@@ -2236,7 +2255,7 @@ ipcMain.handle('google-login', async (event, isUser = false, purpose = 'primary'
     const { authUrl, sessionId } = response.data;
     
     // Abrir navegador externo para login
-    await shell.openExternal(authUrl);
+    await shell.openExternal(security.external(authUrl,true));
     
     // Esperar a que el usuario complete el login (polling)
     const userData = await waitForAuth(sessionId);
@@ -2275,7 +2294,7 @@ ipcMain.handle('google-login', async (event, isUser = false, purpose = 'primary'
         });
       }
     }
-    return userData;
+    return {email:userData.email};
     
   } catch (error) {
     console.error('Error en login:', error);
@@ -2352,7 +2371,7 @@ ipcMain.handle('upload-file', async (event, filePath, targetFolderId = null, sel
     };
     auth();
     const saved = analysisProgress.get(scope, queueId);
-    if (!saved || saved.filePath !== filePath) throw new Error('Selección no guardada; no se inició la subida');
+    if (!saved || !validId(queueId) || fileAuthority.grant(scope,queueId,filePath).hash !== selection.fileSha256) throw new Error('Selección no guardada; no se inició la subida');
     const json = async (route, ref = {}) => (await postReservedJSON(route, ref, scope)).data;
     try {
       return await require('./lib/recoverUpload').recoverUpload({ saved,
@@ -2362,65 +2381,23 @@ ipcMain.handle('upload-file', async (event, filePath, targetFolderId = null, sel
         send: async ({ driveId, fileSha256 }) => {
           const form = new FormData();
           for (const [key,value] of Object.entries({ driveId, fileSha256, queueId, targetFolderId, sessionId: auth() })) form.append(key,value);
-          const input = fs.createReadStream(filePath);
+          return fileAuthority.snapshot(scope,queueId,filePath, async safePath => {
+          assertScope(scope); const input = fs.createReadStream(safePath);
           try {
             form.append('file',input,{filename:saved.fileName,contentType:selection.mimeType});
             return (await axios.post(`${BACKEND_URL}/drive/reserved/upload`,form,{ headers:form.getHeaders(),timeout:DRIVE_UPLOAD_TIMEOUT_MS,maxBodyLength:Infinity })).data.file;
           } finally { input.destroy(); }
+          });
         },
         save: patch => analysisProgress.save(scope,queueId,patch)
       });
     } catch (e) { throw new Error(`Subida pendiente de confirmar (${e.response?.data?.error || e.code || e.message}). Reanuda la misma selección, no la vuelvas a añadir.`); }
   }
-  const sessionId = store.get('sessionId');
-
-  try {
-    // Encontrar o crear la carpeta "Albaranes/No procesado" si no hay destino
-    const uploadFolderId = targetFolderId || await getOrCreateAlbaranesNoProcesadoFolder(sessionId);
-
-    // Support single filePath string or array of paths
-    const paths = Array.isArray(filePath) ? filePath : [filePath];
-    const results = new Array(paths.length);
-    let nextIndex = 0;
-
-    async function uploadWorker() {
-      while (true) {
-        const current = nextIndex;
-        nextIndex += 1;
-        if (current >= paths.length) break;
-
-        const p = paths[current];
-        const formData = new FormData();
-        formData.append('sessionId', sessionId);
-        formData.append('targetFolderId', uploadFolderId);
-        formData.append('file', fs.createReadStream(p));
-
-        // Legacy non-reserved upload (e.g. email attachments): an ambiguous
-        // POST must not be replayed with a consumed stream or a different ID.
-        const response = await axios.post(`${BACKEND_URL}/drive/upload`, formData, {
-          timeout: DRIVE_UPLOAD_TIMEOUT_MS,
-          headers:formData.getHeaders(), maxContentLength:Infinity,maxBodyLength:Infinity
-        });
-
-        results[current] = response.data;
-      }
-    }
-
-    const workers = Array.from(
-      { length: Math.min(DRIVE_UPLOAD_CONCURRENCY, paths.length) },
-      () => uploadWorker()
-    );
-    await Promise.all(workers);
-
-    return results.length === 1 ? results[0] : results;
-  } catch (error) {
-    console.error('Error subiendo archivo:', error);
-    throw new Error(error.response?.data?.error || `No se confirmó la subida (${error.code || error.message}); comprueba Drive antes de repetirla`);
-  }
+  throw Error('Se requiere un archivo autorizado de la cola');
 });
 
-// Seleccionar archivo
 ipcMain.handle('select-file', async () => {
+  const s=activeProgressScope; assertScope(s);
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openFile', 'multiSelections'],
     filters: [
@@ -2429,19 +2406,20 @@ ipcMain.handle('select-file', async () => {
   });
 
   if (!result.canceled && result.filePaths.length > 0) {
-    return result.filePaths; // return array of paths
+    return issueFiles(s,result.filePaths,false);
   }
   return null;
 });
 
 // Seleccionar carpeta (modo explícito)
 ipcMain.handle('select-folder', async () => {
+  const s=activeProgressScope; assertScope(s);
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openDirectory']
   });
 
   if (!result.canceled && result.filePaths.length > 0) {
-    return result.filePaths;
+    return issueFiles(s,result.filePaths,true);
   }
   return null;
 });
@@ -2473,7 +2451,7 @@ ipcMain.handle('list-contents', async (event, folderId = null) => {
 // Abrir URL externa
 ipcMain.handle('open-external', async (event, url) => {
   try {
-    await shell.openExternal(url);
+    await shell.openExternal(security.external(url));
     return true;
   } catch (e) {
     console.error('Error abriendo URL externa:', e);
@@ -2517,8 +2495,8 @@ async function callFoodOrderBackend(pathname, payload = {}, fallbackMessage, opt
   if (!sessionId) throw new Error('Sesión requerida para gestionar pedidos');
   try {
     const response = await postWithRetry(`${BACKEND_URL}${pathname}`, {
-      sessionId,
-      ...payload
+      ...payload,
+      sessionId
     }, { timeout: 30000, retries: options.retries ?? 1 });
     return response.data;
   } catch (error) {
@@ -2697,56 +2675,22 @@ ipcMain.handle('choose-folder', async (event, fileName) => {
 });
 
 // Modal simple para pedir nombre de carpeta (devuelve string o null)
-function promptForFolderName(defaultName) {
-  return new Promise((resolve) => {
-    const modal = new BrowserWindow({
-      parent: mainWindow,
-      modal: true,
-      width: 420,
-      height: 150,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      webPreferences: {
-        nodeIntegration: true,
-        contextIsolation: false
-      }
-    });
-
-    const safeDefault = String(defaultName).replace(/"/g, '&quot;');
-    const html = `<!doctype html><html><body style="font-family: sans-serif; padding:12px;">
-      <h3>Nombre de la nueva carpeta</h3>
-      <input id="name" style="width:100%; font-size:14px; padding:6px;" value="${safeDefault}" />
-      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
-        <button id="cancel">Cancelar</button>
-        <button id="ok">Crear</button>
-      </div>
-      <script>
-        const { ipcRenderer } = require('electron');
-        document.getElementById('ok').addEventListener('click', () => {
-          ipcRenderer.send('new-folder-name', document.getElementById('name').value || '');
-        });
-        document.getElementById('cancel').addEventListener('click', () => {
-          ipcRenderer.send('new-folder-name', null);
-        });
-        window.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') ipcRenderer.send('new-folder-name', document.getElementById('name').value || '');
-          if (e.key === 'Escape') ipcRenderer.send('new-folder-name', null);
-        });
-      </script>
-    </body></html>`;
-
-    ipcMain.once('new-folder-name', (ev, name) => {
-      resolve(name);
-      try { modal.close(); } catch (e) {}
-    });
-
-    modal.removeMenu();
-    modal.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+function promptForFolderName() {
+  return new Promise((resolve,reject) => {
+    const modal=new BrowserWindow({parent:mainWindow,modal:true,width:420,height:155,webPreferences:security.preferences('folderPreload.js')});
+    security.protect(modal); modal.removeMenu();
+    let answer=null;
+    const listener=(event,name)=>{
+      if(!security.trusted(event,modal,'folderPrompt.html')) return;
+      if(name!==null && (typeof name!=='string' || name.length>255)) return;
+      answer=name; modal.close();
+    };
+    ipcMain.on('folder-prompt-answer',listener);
+    modal.once('closed',()=>{ipcMain.removeListener('folder-prompt-answer',listener);resolve(answer);});
+    modal.loadFile(path.join(__dirname,'folderPrompt.html')).catch(e=>{reject(e);modal.close();});
   });
 }
 
-// Obtener información de la sesión
 ipcMain.handle('get-user-info', async () => {
   const auth = getStoredAuth('primary');
   if (!auth?.sessionId) return null;
@@ -2756,7 +2700,7 @@ ipcMain.handle('get-user-info', async () => {
       retries: 1,
       allowAuthRefresh: false
     });
-    return response?.data || null;
+    return {email: response?.data?.email || null};
   };
 
   try {
@@ -2937,7 +2881,7 @@ async function getOrCreateAlbaranesNoProcesadoFolder(sessionId) {
 
 // Señal de cancelación desde el renderer: NO usa ipcMain.handle para no bloquear el renderer
 ipcMain.on('cancel-queue-item', async (event, queueId) => {
-  if (!queueId) return;
+  if (!security.trusted(event,mainWindow) || !validId(queueId) || (!activeJobsByQueueId.has(queueId) && !(activeProgressScope && analysisProgress.get(activeProgressScope,queueId)))) return;
   pendingCancellations.add(queueId);
   mainLog('info', 'cancel-queue-item:received', { queueId });
 
@@ -2961,9 +2905,9 @@ ipcMain.on('cancel-queue-item', async (event, queueId) => {
 });
 
 // Punto de entrada IPC del flujo actual de análisis de archivos.
-ipcMain.handle('calculate-file-hash', async (event, filePath, originalName = '', mimeType = '') => {
-  if (!filePath) throw new Error('filePath requerido');
-  return buildLocalFileHashMeta(filePath, originalName, mimeType);
+ipcMain.handle('calculate-file-hash', (_,ticket,originalName,mimeType,queueId) => {
+  const s=activeProgressScope; assertScope(s); const g=fileAuthority.grant(s,queueId,ticket);
+  return {fileSha256:g.hash,fileSize:g.size,originalName:path.basename(g.path),mimeType};
 });
 
 ipcMain.handle('check-duplicate-file', async (event, payload = {}) => {
@@ -2991,23 +2935,25 @@ ipcMain.handle('check-duplicate-file', async (event, payload = {}) => {
   return response.data;
 });
 
-ipcMain.handle('analyze-file', async (event, filePath, mimeType = '', originalName = '', docType = 'albaran', postProcess = null) => {
-  try {
-    return await analyzeFileWithBackendIA(filePath, mimeType, originalName, docType, postProcess);
-  } catch (error) {
-    console.error('Error analizando archivo con IA:', error);
-    throw new Error(error.response?.data?.error || 'Error al analizar documento con IA');
+ipcMain.handle('analyze-files-batch', async (_,items,docType,scope) => {
+  assertScope(scope);
+  if(!Array.isArray(items)||!items.length||items.length>100) throw Error('Lote no admitido');
+  const results=[];
+  for(const item of items) {
+    assertScope(scope);
+    const row=validId(item.queueId) && analysisProgress.get(scope,item.queueId);
+    if(!row) throw Error('Trabajo no autorizado');
+    const prepared=row.preparedItem;
+    const trustedItem={...item,filePath:'',postProcess:{...item.postProcess,reservedDrive:!!prepared?.reservedDrive,
+      sourceDriveFileId:prepared?.uploadedFileId,sourceDriveFromFolderId:prepared?.targetFolderId,fileSha256:prepared?.fileSha256,fileSize:prepared?.fileSize}};
+    const run=async filePath=>{assertScope(scope);return analyzeFilesWithBackendIABatch([{...trustedItem,filePath}],docType,scope);};
+    if(row.analysisResult?.success || row.jobId || (prepared?.reservedDrive && prepared.uploadedFileId)) results.push(...await run('remote/document'));
+    else if(prepared?.uploadedFileId) {
+      const {localPath}=await downloadDriveFileToTemp({id:prepared.uploadedFileId},'documento');
+      try {results.push(...await run(localPath));} finally {await fs.promises.unlink(localPath).catch(()=>{});}
+    } else results.push(...await fileAuthority.snapshot(scope,item.queueId,item.filePath,run));
   }
-});
-
-ipcMain.handle('analyze-files-batch', async (event, items = [], docType = 'albaran', scope = null) => {
-  try {
-    if (scope && scope !== activeProgressScope) throw new Error('La sesión de la cola ha cambiado');
-    return await analyzeFilesWithBackendIABatch(items, docType, scope);
-  } catch (error) {
-    console.error('Error analizando archivos en batch con IA:', error);
-    throw new Error(error.response?.data?.error || error.message || 'Error al analizar documentos en batch con IA');
-  }
+  return results;
 });
 
 ipcMain.handle('ocr-document', async (event, filePath, mimeType, originalName) => {
@@ -3060,8 +3006,8 @@ ipcMain.handle('send-deduped-email', async (event, payload = {}) => {
 
   try {
     const response = await postWithRetry(`${BACKEND_URL}/email/send-deduped`, {
-      sessionId,
-      ...payload
+      ...payload,
+      sessionId
     });
     return response.data;
   } catch (error) {
@@ -3074,7 +3020,11 @@ ipcMain.handle('send-deduped-email', async (event, payload = {}) => {
 
 
 // Eliminar archivo de Drive por ID (limpia archivos cuyo proceso fue cancelado antes de finalizar)
-ipcMain.handle('delete-drive-file', async (event, fileId) => {
+ipcMain.handle('delete-drive-file', async (event, scope, queueId) => {
+  assertScope(scope);
+  const row = analysisProgress.get(scope, queueId);
+  // The cancel action only owns the Drive copy of this unfinished job.
+  const fileId = row?.status === 'Cancelado' && !row.analysisResult?.success && row.preparedItem?.uploadedFileId;
   const sessionId = store.get('sessionId');
   if (!sessionId || !fileId) {
     return { success: false, error: 'sessionId o fileId requerido' };
@@ -3234,7 +3184,7 @@ async function saveDownloadedFileToTemp(downloadResponse, fallbackName) {
   fs.mkdirSync(tempDir, { recursive: true });
   const headerName = downloadResponse.headers['x-file-name'];
   const safeName = decodeURIComponent(headerName || fallbackName || 'documento').replace(/[\\/]/g, '_');
-  const localPath = path.join(tempDir, `${Date.now()}-${safeName}`);
+  const localPath = path.join(tempDir, `${crypto.randomUUID()}${/^\.\w{1,8}$/.test(path.extname(safeName)) ? path.extname(safeName) : '.bin'}`);
 
   if (downloadResponse.data && typeof downloadResponse.data.pipe === 'function') {
     await new Promise((resolve, reject) => {

@@ -92,12 +92,12 @@ ocr/ocr.exe
 
 ## Seguridad Electron
 
-La configuración actual documentada usa `nodeIntegration: true` y `contextIsolation: false`. Al modificar UI o seguridad:
+Las dos ventanas usan `nodeIntegration: false`, `contextIsolation: true` y `sandbox: true`. Al modificar UI o seguridad:
 
 - No abrir URLs externas sin validación.
 - No insertar HTML no confiable sin sanitizar.
 - Validar IPC y entradas de usuario.
-- Una migración a `preload.js` + `contextBridge` debe ser un cambio planificado y probado, no un refactor accidental.
+- Mantener métodos específicos en el preload. Una ruta o un checkpoint de la cola no es una autorización de lectura. Ejecutar las pruebas de recuperación y de interfaz aislada antes de entregar.
 
 ## Flujos históricos o deshabilitados
 

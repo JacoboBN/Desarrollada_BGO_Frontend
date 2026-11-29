@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DriveShare - Usuario final</title>
   <style>
@@ -1429,6 +1430,7 @@
             <div class="queue-panel" id="upload-queue-panel">
               <div class="queue-header">
                 <h3>Estado de procesamiento</h3>
+                <button type="button" class="btn small" id="recover-pending" hidden>Recuperar archivos pendientes</button>
                 <div class="queue-bulk-controls hidden" id="queue-bulk-controls">
                   <button class="btn btn-secondary small" id="queue-select-all-btn">Seleccionar todo</button>
                   <button class="btn btn-danger small" id="queue-cancel-selected-btn">Cancelar seleccionados</button>
@@ -1498,6 +1500,9 @@
       </div>
     </div>
   
+  <script src="lib/albaranNumbers.js"></script>
+  <script src="lib/documentOrder.js"></script>
+  <script src="lib/documentQuality.js"></script>
   <script src="user.js"></script>
 </body>
 </html>
