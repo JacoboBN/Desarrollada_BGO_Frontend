@@ -1416,7 +1416,14 @@
 
               <div class="database-detail" id="database-row-detail" style="display:none;"></div>
             </div>
-            <div id="folder-summary" class="panel"></div>
+            <div id="folder-summary" class="panel">
+              <div hidden>
+                <h4 style="margin-bottom:8px;"></h4>
+                <p style="color:#555; margin-bottom:6px;">Contenido total: <strong data-count="total"></strong></p>
+                <p style="color:#666; margin-bottom:4px;">Carpetas: <strong data-count="folders"></strong></p>
+                <p style="color:#666;">Archivos: <strong data-count="files"></strong></p>
+              </div>
+            </div>
             <div id="files-list" class="files-grid"></div>
             <!-- <div class="startup-status" id="startup-status">Estado de inicio: esperando...</div> -->
             <div class="queue-panel" id="upload-queue-panel">

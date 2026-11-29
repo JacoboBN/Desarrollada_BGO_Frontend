@@ -3691,7 +3691,7 @@ function renderTreeNode(container, node, currentFolderId, level) {
   el.style.fontWeight = (node.id === currentFolderId) ? 'bold' : 'normal';
 
   const toggleIcon = node.children.length > 0 ? (node.expanded ? '📂' : '📁') : '📄';
-  el.innerHTML = `${toggleIcon} ${node.name}`;
+  el.textContent = `${toggleIcon} ${node.name}`;
   // Auto-expand this branch if it contains the current folder
   if (currentFolderId && nodeContains(node, currentFolderId)) {
     node.expanded = true;
@@ -3786,14 +3786,11 @@ async function loadFolderContents(folderId = null, pushToBreadcrumb = true, fold
     const folderCount = folders.length;
     const fileCount = docs.length;
     if (folderSummary) {
-      const summaryHtml = `
-        <h4 style="margin-bottom:8px;">${currentName}</h4>
-        <p style="color:#555; margin-bottom:6px;">Contenido total: <strong>${total}</strong></p>
-        <p style="color:#666; margin-bottom:4px;">Carpetas: <strong>${folderCount}</strong></p>
-        <p style="color:#666;">Archivos: <strong>${fileCount}</strong></p>
-      `;
-
-      folderSummary.innerHTML = summaryHtml;
+      folderSummary.querySelector('h4').textContent = currentName;
+      folderSummary.querySelector('[data-count="total"]').textContent = total;
+      folderSummary.querySelector('[data-count="folders"]').textContent = folderCount;
+      folderSummary.querySelector('[data-count="files"]').textContent = fileCount;
+      folderSummary.firstElementChild.hidden = false;
     }
 
     const currentNameLower = (currentName || '').toLowerCase();
