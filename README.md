@@ -169,7 +169,7 @@ Estas funcionalidades se conservan, pero no forman parte del flujo activo por de
 - **OCR local de Electron:** conserva el handler `ocr-document`, `performLocalOCR`, `getBinaryPaths` y el recurso `ocr/ocr.exe` configurado para el empaquetado Windows.
 - **Comparación compleja por líneas:** la lógica permanece en `compareFacturaWithAlbaranes` y sus helpers. El flujo activo compara por totales; reactivarla requiere incorporar una selección de modo y revisar los emails de comparación.
 - **Centros:** el flujo no se muestra en la interfaz de entrega porque todavía no está definido ni probado.
-- **Limpieza de datos de prueba:** el endpoint técnico existe para soporte, pero queda bloqueado por defecto y requiere `DRIVESHARE_ENABLE_DANGEROUS_TOOLS=true` en el backend. No forma parte de la interfaz de usuario.
+- **Borrado global:** no existe operación de limpieza global ni en la interfaz ni en la API del backend actualizado.
 - **Comparación forzada manual desde UI:** la comparación programática de facturas pendientes se conserva, pero no hay botón manual en la interfaz.
 
 No documentar estas funciones como activas sin reactivarlas y probarlas.
