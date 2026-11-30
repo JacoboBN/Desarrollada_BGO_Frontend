@@ -94,6 +94,7 @@ const foodEmailCounter = document.getElementById('food-email-counter');
 const queueList = document.getElementById('upload-queue-list');
 const queueTimeEstimateEl = document.getElementById('queue-time-estimate');
 const queueBulkControls = document.getElementById('queue-bulk-controls');
+const queueResumeAllBtn = document.getElementById('queue-resume-all-btn');
 const queueSelectAllBtn = document.getElementById('queue-select-all-btn');
 const queueCancelSelectedBtn = document.getElementById('queue-cancel-selected-btn');
 const uploadQueue = new Map();
@@ -4239,7 +4240,46 @@ recoveryButton.addEventListener('click',async()=>{
   finally { recoveryButton.disabled=false; }
 });
 
+function canResumeQueueItem(item) {
+  return item.status === 'Pendiente de reanudar' && !item.resuming;
+}
+
+async function resumeQueueItems(entries) {
+  const scope = progressScope;
+  const pending = entries.filter(([, item]) => canResumeQueueItem(item));
+  if (!pending.length) return;
+  // Reservar el lote antes de esperar: las acciones individual y global comparten el bloqueo.
+  for (const [, item] of pending) item.resuming = true;
+  renderQueue();
+  for (const [id, item] of pending) {
+    const isCurrent = () => scope === progressScope && uploadQueue.get(id) === item;
+    try {
+      await progressWriteTail;
+      if (!isCurrent() || item.status !== 'Pendiente de reanudar') continue;
+      const saved = await api['analysis-progress-item'](scope, id);
+      if (!isCurrent() || item.status !== 'Pendiente de reanudar') continue;
+      if (!saved) throw new Error('Reautentica la misma cuenta');
+      if (saved.retryRemote) throw new Error('No se pudo verificar Drive. Reintenta cuando haya conexión.');
+      if (saved.needsLocal) {
+        item.needsLocal = true;
+        item.status = 'Pendiente de archivo';
+        continue;
+      }
+      updateQueueStep(id, 'En cola');
+      await enqueueUploadFlow(() => {
+        if (isCurrent() && item.status === 'En cola') return uploadFilesToFolder(saved.parentFolderName, [saved]);
+      }, { label: 'Reanudar' });
+    } catch (e) {
+      if (isCurrent()) showStatus(`No se pudo reanudar ${item.fileName}`, 'error', e.message);
+    } finally {
+      item.resuming = false;
+      if (isCurrent()) renderQueue();
+    }
+  }
+}
+
 function renderQueue() {
+  queueResumeAllBtn.disabled = !Array.from(uploadQueue.values()).some(canResumeQueueItem);
   recoveryButton.hidden=![...uploadQueue.values()].some(i=>i.needsLocal && !TERMINAL_STATUSES.has(i.status));
   if (!queueList) return;
 
@@ -4308,20 +4348,8 @@ function renderQueue() {
     statusLabel.textContent = item.status;
     if (item.status === 'Pendiente de reanudar') {
       const retry = document.createElement('button'); retry.textContent = 'Reanudar';
-      retry.onclick = async () => {
-        retry.disabled = true;
-        try {
-          await progressWriteTail;
-          const scope = progressScope;
-          const saved = await api['analysis-progress-item'](scope, id);
-          if (!saved || scope !== progressScope) throw new Error('Reautentica la misma cuenta');
-          if(saved.retryRemote) throw new Error('No se pudo verificar Drive. Reintenta cuando haya conexión.');
-          if(saved.needsLocal) { item.needsLocal=true; item.status='Pendiente de archivo'; renderQueue(); return; }
-          updateQueueStep(id, 'En cola');
-          await enqueueUploadFlow(() => uploadFilesToFolder(saved.parentFolderName, [saved]), {label:'Reanudar'});
-        } catch(e) { showStatus('No se pudo reanudar', 'error', e.message); }
-        finally { retry.disabled=false; }
-      };
+      retry.disabled = !canResumeQueueItem(item);
+      retry.onclick = () => resumeQueueItems([[id, item]]);
       leftRow.appendChild(retry);
     }
     statusLabel.setAttribute('role', 'status');
@@ -4418,6 +4446,8 @@ function renderQueue() {
 
   refreshQueueTimeEstimate();
 }
+
+queueResumeAllBtn.addEventListener('click', () => resumeQueueItems(Array.from(uploadQueue.entries())));
 
 if (queueSelectAllBtn) {
   queueSelectAllBtn.addEventListener('click', toggleSelectAllEligibleQueueItems);

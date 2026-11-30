@@ -541,6 +541,11 @@
       display: none;
     }
 
+    .queue-bulk-controls button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
     .queue-item-header {
       display: flex;
       align-items: center;
@@ -1431,9 +1436,12 @@
               <div class="queue-header">
                 <h3>Estado de procesamiento</h3>
                 <button type="button" class="btn small" id="recover-pending" hidden>Recuperar archivos pendientes</button>
-                <div class="queue-bulk-controls hidden" id="queue-bulk-controls">
-                  <button class="btn btn-secondary small" id="queue-select-all-btn">Seleccionar todo</button>
-                  <button class="btn btn-danger small" id="queue-cancel-selected-btn">Cancelar seleccionados</button>
+                <div class="queue-bulk-controls">
+                  <button type="button" class="btn btn-secondary small" id="queue-resume-all-btn" disabled>Reanudar todos</button>
+                  <div class="queue-bulk-controls hidden" id="queue-bulk-controls">
+                    <button class="btn btn-secondary small" id="queue-select-all-btn">Seleccionar todo</button>
+                    <button class="btn btn-danger small" id="queue-cancel-selected-btn">Cancelar seleccionados</button>
+                  </div>
                 </div>
               </div>
               <div class="queue-estimate" id="queue-time-estimate"></div>
