@@ -29,7 +29,7 @@ Actualizar cliente y backend coordinadamente: el backend nuevo rechaza con `401`
 antiguos, y el cliente nuevo no vuelve al protocolo antiguo. El runtime Electron no se ha actualizado.
 Para staging establecer `BACKEND_URL` explícitamente y usar un perfil y Drive de pruebas.
 
-- Node.js/npm.
+- Para instalar y compilar: Node.js 22 (mínimo 22.12.0) y npm.
 - Windows para el build actualmente soportado.
 - Backend accesible por `BACKEND_URL` o por la URL de producción por defecto.
 - Credenciales OAuth configuradas en el backend.
@@ -210,7 +210,7 @@ Las notificaciones automáticas se registran y deduplican en PostgreSQL por orga
 
 Las dos ventanas usan `sandbox: true`, `contextIsolation: true` y `nodeIntegration: false`. La interfaz principal solo recibe operaciones concretas a través de `window.driveShare`; el diálogo de nueva carpeta no recibe esa API. El proceso principal comprueba ventana, marco, página y argumentos. La navegación está bloqueada y las URL de OAuth y de documentos tienen listas de destinos distintas.
 
-Al seleccionar documentos, el proceso principal calcula SHA-256 y vincula la lectura al archivo, al trabajo y a la cuenta. El permiso persiste en el perfil de Electron, fuera de los datos de cola que puede actualizar la interfaz. No borres ese perfil para actualizar la aplicación. En Electron 28, solo el preload lee `File.path` durante un arrastre real para autorizar documentos; las rutas antiguas guardadas por la página no otorgan permisos. Revalidar esta integración antes de actualizar Electron.
+Al seleccionar documentos, el proceso principal calcula SHA-256 y vincula la lectura al archivo, al trabajo y a la cuenta. El permiso persiste en el perfil de Electron, fuera de los datos de cola que puede actualizar la interfaz. No borres ese perfil para actualizar la aplicación. Durante un arrastre real, solo el preload usa `webUtils.getPathForFile` para autorizar documentos; la página recibe identificadores, no rutas. Las rutas antiguas guardadas por la página no otorgan permisos.
 
 **Recuperar archivos pendientes** abre un selector múltiple. Se recuperan solo coincidencias de contenido inequívocas, aunque el archivo se haya renombrado. Seleccionar menos archivos o cancelar el diálogo no elimina entradas. No se asignan archivos por nombre; sin una huella previa, o si varias entradas o selecciones tienen la misma huella, el trabajo queda pendiente para revisión. Una reserva sin respuesta se consulta en Drive primero; un fallo de red no se interpreta como archivo ausente. Los jobs, resultados y subidas confirmadas no necesitan autorización local.
 

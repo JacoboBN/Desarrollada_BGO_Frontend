@@ -50,7 +50,7 @@ const timer=setTimeout(()=>{console.error('Isolation smoke test timed out');app.
 async function run(){
   require('../main.js'); const win=await first;const js=source=>win.webContents.executeJavaScript(source);
   assert.equal(win.webContents.getLastWebPreferences().sandbox,true);
-  const rendererLogs=[];win.webContents.on('console-message',(_event,_level,msg)=>rendererLogs.push(msg));
+  const rendererLogs=[];win.webContents.on('console-message',details=>rendererLogs.push(details.message));
   await js(`window.dispatchEvent(new ErrorEvent('error',{cancelable:true,message:${JSON.stringify(canary)},error:new Error(${JSON.stringify(canary)})}))`);
   assert.ok(rendererLogs.some(x=>x.includes('window.error')));assert.ok(!rendererLogs.join('\n').includes(canary));
   const login=await js(`driveShare['google-login'](false)`);assert.deepEqual(login,{email:'test@example.invalid'});assert.equal(opened.length,1);
@@ -59,7 +59,7 @@ async function run(){
   assert.ok(!(await js('t')).includes(profile));
   await assert.rejects(js(`driveShare['calculate-file-hash'](${JSON.stringify(doc)},'example.pdf','application/pdf','q')`));
   const res=await js(`driveShare['upload-file'](t,'target',{scope:s,queueId:'q',mimeType:'application/pdf',...hash})`);assert.equal(res.file.id,'reserved');
-  // Chromium delivers File.path to the isolated preload for a trusted drop. The
+  // The isolated preload resolves disk-backed Files only on a trusted drop. The
   // UI callback only receives tickets; a DOM-constructed drop never calls it.
   await js(`window.dropped=[];driveShare.onFilesDropped((id,files)=>dropped.push([id,files]));const zone=document.querySelector('#upload-drop-zone-files');zone.dispatchEvent(new DragEvent('drop',{bubbles:true,dataTransfer:new DataTransfer()}));`);
   assert.deepEqual(await js('dropped'),[]);
