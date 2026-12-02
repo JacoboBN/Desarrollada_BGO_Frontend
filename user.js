@@ -15,6 +15,8 @@ function saveQueueProgress(queueId, patch) {
 function restoreQueueProgress(saved) {
   if (progressScope === saved.scope) return;
   progressScope = saved.scope;
+  hiddenCompletedIds = loadHiddenCompleted(saved.scope);
+  lastAttention = null;
   progressWriteTail = Promise.resolve();
   uploadQueue.clear();
   canceledQueueIds.clear();
@@ -97,6 +99,12 @@ const queueBulkControls = document.getElementById('queue-bulk-controls');
 const queueResumeAllBtn = document.getElementById('queue-resume-all-btn');
 const queueSelectAllBtn = document.getElementById('queue-select-all-btn');
 const queueCancelSelectedBtn = document.getElementById('queue-cancel-selected-btn');
+const hideDoneBtn = document.getElementById('queue-hide-done');
+const showDoneBtn = document.getElementById('queue-show-done');
+const attentionBanner = document.getElementById('queue-attention');
+const attentionText = document.getElementById('queue-attention-text');
+let hiddenCompletedIds = new Set();
+let lastAttention = null;
 const uploadQueue = new Map();
 const canceledQueueIds = new Set();
 const queueFilePathMap = new Map(); // queueId → Drive file ID del archivo subido (para borrarlo de Drive si se cancela antes de finalizar el pipeline IA)
@@ -190,6 +198,7 @@ function showDuplicateProcessedConfirm(fileName, duplicateInfo = {}) {
     const cleanup = () => {
       duplicateConfirmModal.classList.remove('active');
       duplicateConfirmModal.setAttribute('aria-hidden', 'true');
+      updateQueueAttention();
       duplicateConfirmNo.removeEventListener('click', onNo);
       duplicateConfirmYes.removeEventListener('click', onYes);
       document.removeEventListener('keydown', onKeyDown, true);
@@ -206,6 +215,7 @@ function showDuplicateProcessedConfirm(fileName, duplicateInfo = {}) {
     document.addEventListener('keydown', onKeyDown, true);
     duplicateConfirmModal.classList.add('active');
     duplicateConfirmModal.setAttribute('aria-hidden', 'false');
+    updateQueueAttention();
     setTimeout(() => duplicateConfirmNo.focus(), 0);
   });
 }
@@ -4278,7 +4288,62 @@ async function resumeQueueItems(entries) {
   }
 }
 
+function loadHiddenCompleted(scope) {
+  try {
+    const ids = JSON.parse(localStorage.getItem(`queue-hidden:${scope}`));
+    return new Set(Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : []);
+  } catch { return new Set(); }
+}
+
+function changeCompletedVisibility(hide) {
+  if (hide) {
+    for (const [id, item] of uploadQueue) {
+      if (isQueueTerminalSuccessStatus(item.status)) hiddenCompletedIds.add(id);
+    }
+  } else hiddenCompletedIds.clear();
+  // Presentation only: never call the cancellation, progress or Drive APIs here.
+  try {
+    if (progressScope) {
+      const key = `queue-hidden:${progressScope}`;
+      if (hiddenCompletedIds.size) localStorage.setItem(key, JSON.stringify([...hiddenCompletedIds]));
+      else localStorage.removeItem(key);
+    }
+  } catch { /* Without local storage the choice still applies to this session. */ }
+  renderQueue();
+}
+hideDoneBtn.addEventListener('click', () => changeCompletedVisibility(true));
+showDoneBtn.addEventListener('click', () => changeCompletedVisibility(false));
+
+function updateQueueAttention() {
+  const duplicate = duplicateConfirmModal.classList.contains('active');
+  let recover = 0, resume = 0;
+  for (const item of uploadQueue.values()) {
+    if (item.needsLocal && !TERMINAL_STATUSES.has(item.status)) recover++;
+    else if (item.status === 'Pendiente de reanudar') resume++;
+  }
+  const reason = duplicate ? 'duplicate' : recover ? 'recover' : resume ? 'resume' : null;
+  const text = [recover && `Archivos que debes volver a seleccionar: ${recover}.`,
+    resume && `Documentos que debes reanudar: ${resume}.`].filter(Boolean).join(' ');
+  if (attentionText.textContent !== text) attentionText.textContent = text;
+  attentionBanner.hidden = duplicate || !reason;
+  if (lastAttention === reason) return;
+  lastAttention = reason;
+  if (progressScope) api['queue-attention'](progressScope, reason || 'clear')
+    .catch(error => uiLog('error', 'queue-attention:error', serializeUiError(error)));
+}
+
+function focusQueueAttention() {
+  if (duplicateConfirmModal.classList.contains('active')) return duplicateConfirmNo.focus();
+  if (!lastAttention) return;
+  setDatabasePanelVisible(false);
+  setFoodOrderPanelVisible(false);
+  (lastAttention === 'recover' ? recoveryButton : queueResumeAllBtn).focus();
+}
+document.getElementById('queue-attention-open').addEventListener('click', focusQueueAttention);
+api['on-queue-attention-open'](({scope}) => { if (scope === progressScope) focusQueueAttention(); });
+
 function renderQueue() {
+  updateQueueAttention();
   queueResumeAllBtn.disabled = !Array.from(uploadQueue.values()).some(canResumeQueueItem);
   recoveryButton.hidden=![...uploadQueue.values()].some(i=>i.needsLocal && !TERMINAL_STATUSES.has(i.status));
   if (!queueList) return;
@@ -4302,6 +4367,19 @@ function renderQueue() {
     }
   });
 
+  const visible = [];
+  let hidden = 0, canHide = false;
+  for (const entry of uploadQueue) {
+    const [id, item] = entry;
+    if (isQueueTerminalSuccessStatus(item.status)) {
+      if (hiddenCompletedIds.has(id)) { hidden++; continue; }
+      canHide = true;
+    }
+    visible.push(entry);
+  }
+  hideDoneBtn.hidden = !canHide;
+  showDoneBtn.hidden = !hidden;
+  showDoneBtn.textContent = `Mostrar ocultos (${hidden})`;
   if (uploadQueue.size === 0) {
     queueList.innerHTML = '<p style="color:#666">Aún no has subido documentos.</p>';
     queueCompletionNotified = false;
@@ -4311,7 +4389,8 @@ function renderQueue() {
   }
 
   queueList.innerHTML = '';
-  Array.from(uploadQueue.entries()).reverse().forEach(([id, item]) => {
+  if (!visible.length) queueList.textContent = 'No hay documentos visibles. Puedes volver a mostrar los completados.';
+  visible.reverse().forEach(([id, item]) => {
     const steps = Array.isArray(item.steps) && item.steps.length > 0
       ? item.steps
       : DEFAULT_QUEUE_STEPS;

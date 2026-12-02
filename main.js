@@ -2591,6 +2591,31 @@ ipcMain.handle('compare-pending-invoices-database', async (event, payload = {}) 
   }
 });
 
+// Only fixed messages appear on the desktop; never expose document names there.
+let attentionNotification = null;
+ipcMain.handle('queue-attention', (_, scope, reason) => {
+  assertScope(scope);
+  const previous = attentionNotification;
+  attentionNotification = null;
+  previous?.close();
+  if (reason === 'clear' || !Notification.isSupported()) return;
+  const body = {
+    duplicate: 'Confirma si quieres volver a procesar un documento duplicado.',
+    recover: 'Selecciona los archivos que faltan para continuar.',
+    resume: 'Hay documentos pendientes de reanudar.'
+  }[reason];
+  const notice = new Notification({title: '⚠ Acción necesaria', body});
+  attentionNotification = notice;
+  notice.on('click', () => {
+    if (attentionNotification !== notice || activeProgressScope !== scope || !mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    emitToRenderer('queue-attention-open', {scope});
+  });
+  notice.show();
+});
+
 ipcMain.handle('notify-tasks-completed', async () => {
   const title = 'Tareas completadas';
   const body = 'Se han procesado todos los archivos de la cola.';

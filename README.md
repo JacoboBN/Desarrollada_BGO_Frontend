@@ -9,6 +9,8 @@ Aplicación de escritorio Electron para gestionar facturas y albaranes con Googl
 - Subida única de documentos: se pueden mezclar facturas y albaranes y la IA identifica cada tipo automáticamente.
 - Envío de documentos al backend para análisis asíncrono con IA.
 - Polling de jobs y cancelación de elementos en cola.
+- **Acción necesaria** distingue las decisiones sobre duplicados, los archivos que hay que recuperar y las subidas pendientes de reanudar del aviso final de la cola. Si el sistema no muestra el aviso de escritorio, la indicación sigue en la aplicación.
+- **Ocultar completados de esta vista** solo oculta las filas que ya han terminado correctamente. **Mostrar ocultos** las recupera. Esta preferencia es local a la cuenta y al equipo; no cancela trabajos ni borra documentos de Drive, del disco o del historial.
 - Persistencia de las extracciones de IA en PostgreSQL y comparación de facturas contra albaranes por totales desde la base de datos.
 - Comparación automática de documentos relacionados, independientemente del orden de subida; Drive solo representa su estado visual (`No procesado`, `No comparado`, `Documentos`).
 - Vista **Datos** en modo solo lectura para consultar facturas, albaranes, proveedores, pedidos y actividad reciente sin exponer identificadores ni campos técnicos.

@@ -1,7 +1,7 @@
 'use strict';
 // Real main, preloads and renderers. Only the OS dialogs, browser, updater and
 // HTTP transport are stubbed. No real profiles, accounts, or network sockets.
-const {app,BrowserWindow,dialog,shell}=require('electron');
+const {app,BrowserWindow,dialog,shell,Notification}=require('electron');
 const assert=require('node:assert/strict'), fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const profile=fs.mkdtempSync(path.join(os.tmpdir(),'drive-isolation-'));
 app.setPath('userData',profile); app.disableHardwareAcceleration();
@@ -13,6 +13,10 @@ const opened=[],calls=[];let confirmed=false,done=false,cancelMode=false,cancell
 shell.openExternal=async url=>{opened.push(url);};
 dialog.showOpenDialog=async(_,options)=>{assert.ok(options.properties.includes('multiSelections'));return {canceled:false,filePaths:[doc]};};
 dialog.showMessageBox=async()=>({response:0});
+const notices=[];
+Notification.isSupported=()=>true;
+Notification.prototype.show=function(){notices.push(this);};
+Notification.prototype.close=function(){};
 let generation=0,rejectedSubmit=false,rejectedPoll=false,submissions=0;
 const canary='sentinel-opaque-provider-credential';
 const expired=()=>Object.assign(new Error(canary),{response:{status:401,data:{error:canary}}});
@@ -86,10 +90,38 @@ async function run(){
   const answer=js(`driveShare['choose-folder']('example.pdf')`);const modal=await prompt;
   assert.equal(await modal.webContents.executeJavaScript(`typeof require + ':' + typeof driveShare`),'undefined:undefined');
   await modal.webContents.executeJavaScript(`document.querySelector('#ok').click()`);assert.equal(await answer,'folder-id');
+  const remoteCount=calls.length;
+  const before=await js(`driveShare['analysis-progress-item'](s,'q')`);
+  await js(`restoreQueueProgress({scope:s,items:[{queueId:'q',fileName:'done.pdf',status:'Completado'},
+    {queueId:'e',fileName:'error.pdf',status:'Error'}, {queueId:'c',fileName:'cancel.pdf',status:'Cancelado'},
+    {queueId:'p',fileName:'pending.pdf',needsLocal:true}]});
+    window.names=()=>Array.from(queueList.querySelectorAll('.file-name'),e=>e.textContent);
+    showSection('upload'); hideDoneBtn.click(); renderQueue(); renderQueue();`);
+  assert.deepEqual(await js('names()'),['pending.pdf','cancel.pdf','error.pdf']);
+  assert.deepEqual(await js(`driveShare['analysis-progress-item'](s,'q')`),before);
+  assert.equal(await js(`uploadQueue.size===4 && loadHiddenCompleted(s).has('q') && !loadHiddenCompleted('other').has('q')`),true);
+  assert.equal(notices.filter(n=>n.title.includes('Acción')).length,1);
+  assert.equal(notices.some(n=>n.title==='Tareas completadas'),false);
+  await js(`uploadQueue.get('p').needsLocal=false; uploadQueue.get('p').status='Pendiente de reanudar'; renderQueue();`);
+  await js(`driveShare['get-app-version']()`); // IPC barrier
+  assert.match(notices.at(-1).body,/reanudar/);
+  notices.at(-1).emit('click');
+  assert.equal(await js(`document.activeElement===queueResumeAllBtn`),true);
+  await js(`uploadQueue.get('p').status='En cola'; renderQueue(); window.choice=showDuplicateProcessedConfirm('test.pdf'); renderQueue(); renderQueue(); void 0`);
+  await js(`driveShare['get-app-version']()`);
+  assert.equal(notices.filter(n=>n.body.includes('duplicado')).length,1);
+  await js('duplicateConfirmYes.click()');assert.equal(await js('choice'),true);
+  await js(`uploadQueue.get('p').status='Completado'; renderQueue();`);
+  assert.deepEqual(await js('names()'),['pending.pdf','cancel.pdf','error.pdf']);
+  await js(`hideDoneBtn.click(); showDoneBtn.click();`);
+  await js(`driveShare['get-app-version']()`);
+  assert.deepEqual(await js('names()'),['pending.pdf','cancel.pdf','error.pdf','done.pdf']);
+  assert.equal(notices.filter(n=>n.title==='Tareas completadas').length,1);
+  assert.equal(calls.length,remoteCount);
   require('electron-updater').autoUpdater.logger.error(canary,{headers:{Authorization:canary}});
   const logFile=require('electron-log').transports.file.getFile().path;
   const output=fs.readFileSync(logFile,'utf8');assert.ok(output.includes('HTTP request:error'));
   for(const secret of [canary,'mock-session-','mock-refresh','mock-flow'])assert.ok(!output.includes(secret),'secret in Electron file log');
-  console.log('PASS isolated flow: login, renew submit/poll, safe logs, upload, cancellation, checkpoint and modal');
+  console.log('PASS isolated flow: login, renew submit/poll, safe logs, upload, cancellation, checkpoint, modal, queue attention and view-only hiding');
 }
 run().then(()=>{clearTimeout(timer);app.exit(0);}).catch(e=>{console.error(e);app.exit(1);});

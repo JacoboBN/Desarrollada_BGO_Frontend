@@ -533,6 +533,7 @@
 
     .queue-bulk-controls {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
     }
@@ -759,6 +760,14 @@
       text-align: center;
     }
 
+    .queue-attention {
+      background: #fff3cd;
+      color: #654500;
+      border-left: 4px solid #a56800;
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+    }
     .duplicate-confirm-title {
       font-size: 19px;
       font-weight: 800;
@@ -1247,7 +1256,7 @@
 
     <div class="duplicate-confirm-modal" id="duplicate-confirm-modal" aria-hidden="true">
       <div class="duplicate-confirm-card" role="dialog" aria-modal="true" aria-labelledby="duplicate-confirm-title">
-        <div class="duplicate-confirm-title" id="duplicate-confirm-title">Archivo ya procesado</div>
+      <div class="duplicate-confirm-title queue-attention" id="duplicate-confirm-title">⚠ Acción necesaria: archivo ya procesado</div>
         <div class="duplicate-confirm-message" id="duplicate-confirm-message"></div>
         <div class="duplicate-confirm-details" id="duplicate-confirm-details"></div>
         <div class="duplicate-confirm-actions">
@@ -1368,6 +1377,10 @@
 
           <div id="search-results" class="search-results"></div>
 
+          <div class="queue-attention" id="queue-attention" role="status" hidden>
+            <strong>⚠ Acción necesaria.</strong> <span id="queue-attention-text"></span>
+            <button type="button" class="btn btn-secondary small" id="queue-attention-open">Ver pendiente</button>
+          </div>
           <section class="dashboard">
             <div class="dashboard-intro">
               <h2>Panel principal</h2>
@@ -1438,6 +1451,8 @@
                 <button type="button" class="btn small" id="recover-pending" hidden>Recuperar archivos pendientes</button>
                 <div class="queue-bulk-controls">
                   <button type="button" class="btn btn-secondary small" id="queue-resume-all-btn" disabled>Reanudar todos</button>
+                  <button type="button" class="btn btn-secondary small" id="queue-hide-done" hidden>Ocultar completados de esta vista</button>
+                  <button type="button" class="btn btn-secondary small" id="queue-show-done" hidden>Mostrar ocultos</button>
                   <div class="queue-bulk-controls hidden" id="queue-bulk-controls">
                     <button class="btn btn-secondary small" id="queue-select-all-btn">Seleccionar todo</button>
                     <button class="btn btn-danger small" id="queue-cancel-selected-btn">Cancelar seleccionados</button>

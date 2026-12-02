@@ -10,7 +10,8 @@ if (process.isMainFrame) {
     return reply.value;
   }
   for (const op of operations) api[op] = (...args) => invoke(op,...args);
-  for (const op of ['queue-event','startup-status','updater-status']) api['on-'+op] = callback => {
+  api['queue-attention'] = (scope,reason) => invoke('queue-attention',scope,reason);
+  for (const op of ['queue-event','startup-status','updater-status','queue-attention-open']) api['on-'+op] = callback => {
     const listener = (_,payload) => callback(payload); ipcRenderer.on(op,listener);
     return () => ipcRenderer.removeListener(op,listener);
   };
