@@ -128,21 +128,9 @@ Consulta `assets/bin/README.md` para detalles de los binarios.
 
 ## Release y actualizaciones
 
-La configuración de `electron-builder` publica/consulta releases en:
+Repositorio de actualizaciones: `JacoboBN/Desarrollada_BGO_Frontend`. Sube el cambio de versión (package.json y lockfile) y la etiqueta `vX.Y.Z` correspondiente. No crees una release a mano ni uses `--publish always`.
 
-```text
-https://github.com/JacoboBN/frontend_factura_albaran
-```
-
-El repositorio fuente remoto de este checkout puede ser distinto:
-
-```text
-Repositorio de actualizaciones configurado en `package.json`.
-```
-
-Si el workflow se ejecuta desde un repo y publica en otro, `GITHUB_TOKEN` puede no ser suficiente. En ese caso se necesita un token con permisos sobre el repositorio de publicación.
-
-El workflow valida que el tag `vX.Y.Z` coincida con `package.json.version` antes de publicar.
+GitHub Actions compila Windows con `--publish never`. Un solo publicador por etiqueta carga el instalador, su `.blockmap` y `latest.yml` en un borrador, compara los archivos remotos con la compilación y comprueba el SHA-512 del manifiesto. Solo entonces lo hace público y verifica la descarga sin credenciales. Si falla, reintenta el mismo workflow: reutiliza su borrador o verifica la release pública sin modificarla. Ante etiquetas duplicadas se detiene.
 
 ## Estructura de Drive esperada
 
@@ -266,4 +254,4 @@ Verifica que existen iconos, `assets/bin/win` y `ocr/ocr.exe`, o ajusta `package
 
 ### Las actualizaciones no aparecen
 
-Verifica que la release existe en `frontend_factura_albaran`, que el tag coincide con `package.json.version` y que los artefactos `latest.yml`/instalador se publicaron correctamente.
+Comprueba el paso de publicación del workflow y que `latest.yml` se pueda descargar sin iniciar sesión desde la release en `JacoboBN/Desarrollada_BGO_Frontend`.
