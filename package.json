@@ -1,6 +1,6 @@
 {
   "name": "driveshare-app",
-  "version": "0.0.13",
+  "version": "0.0.14",
   "description": "DriveShare - App de escritorio",
   "main": "main.js",
   "scripts": {
