@@ -22,10 +22,10 @@ if (process.isMainFrame) {
     const zone = event.target.closest?.('#upload-drop-zone,#upload-drop-zone-files');
     if (!zone || !event.isTrusted) return;
     event.preventDefault(); const target=zone.id;
-    // Resolve native paths only in the isolated preload; expose tickets, not paths.
+    // Expose only tickets and the omission summary, never native paths.
     const paths=Array.from(event.dataTransfer.files,f=>webUtils.getPathForFile(f)).filter(Boolean);
-    const tickets=await invoke('accept-native-drop',paths);
-    for(const cb of drops) cb(target,tickets);
+    const selection=await invoke('accept-native-drop',paths);
+    for(const cb of drops) cb(target,selection);
   },true);
   contextBridge.exposeInMainWorld('driveShare',api);
 }

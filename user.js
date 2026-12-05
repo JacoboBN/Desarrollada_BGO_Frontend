@@ -15,6 +15,7 @@ function saveQueueProgress(queueId, patch) {
 function restoreQueueProgress(saved) {
   if (progressScope === saved.scope) return;
   progressScope = saved.scope;
+  renderSelectionNotice(0, null);
   hiddenCompletedIds = loadHiddenCompleted(saved.scope);
   lastAttention = null;
   progressWriteTail = Promise.resolve();
@@ -2705,7 +2706,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
       ? preQueuedItems.map(item => item.filePath)
       : ((Array.isArray(selectedFilePaths) && selectedFilePaths.length > 0)
         ? selectedFilePaths
-        : await api['select-file']());
+        : []);
     uiLog('log', 'uploadFilesToFolder:selected-files', { count: filePaths?.length || 0 });
 
     if (filePaths && filePaths.length > 0) {
@@ -3229,21 +3230,39 @@ function queueUploadsAsWaiting(parentFolderName, filePaths = []) {
   });
 }
 
-async function scheduleUploadFlow(parentFolderName, selectedFilePaths = null, sourceMode = 'auto') {
-  const rawPaths = (Array.isArray(selectedFilePaths) && selectedFilePaths.length > 0)
-    ? selectedFilePaths
-    : (sourceMode === 'folder'
+function renderSelectionNotice(accepted, omitted) {
+  const notice = document.getElementById('selection-notice');
+  const text = document.getElementById('selection-notice-text');
+  if (!omitted?.count) {
+    text.textContent = '';
+    notice.hidden = true;
+    return;
+  }
+  const queued = accepted === 0 ? 'No se añadió ningún archivo a la cola.' :
+    `${accepted} ${accepted === 1 ? 'archivo' : 'archivos'} en cola.`;
+  const rest = omitted.count - omitted.names.length;
+  const skipped = omitted.count === 1 ? 'Se omitió 1 archivo' : `Se omitieron ${omitted.count} archivos`;
+  text.textContent = `${queued} ${skipped} por su extensión: ${omitted.names.join(', ')}${rest ? ` y ${rest} más` : ''}.` +
+    (omitted.hasZip ? ' Para incluir el contenido de un ZIP, descomprímelo y arrastra la carpeta resultante.' : '');
+  notice.hidden = false;
+}
+
+document.getElementById('selection-notice-close').addEventListener('click', () => renderSelectionNotice(0, null));
+
+async function scheduleUploadFlow(parentFolderName, selection = null, sourceMode = 'auto') {
+  selection = selection ?? (sourceMode === 'folder'
       ? await api['select-folder']()
       : await api['select-file']());
-
-  const filePaths = rawPaths || [];
-
-  if (!filePaths || !filePaths.length) {
-    showStatus('No se detectaron archivos válidos en la selección (carpeta o archivos).', 'error');
+  if (!selection) return; // Selector cancelado.
+  const { tickets: filePaths, omitted } = selection;
+  if (!filePaths.length) {
+    renderSelectionNotice(0, omitted);
+    if (!omitted.count) showStatus('No se detectaron archivos válidos en la selección (carpeta o archivos).', 'error');
     return;
   }
 
   const queuedItems = queueUploadsAsWaiting(parentFolderName, filePaths);
+  renderSelectionNotice(queuedItems.length, omitted);
   await progressWriteTail;
   await enqueueUploadFlow(
     async () => {
@@ -3911,17 +3930,12 @@ function bindDropHandlers(element, onDrop) {
     element.classList.remove('drag-over');
   });
 
-  api.onFilesDropped(async (target, droppedFilePaths) => {
+  api.onFilesDropped(async (target, selection) => {
     if (target !== element.id) return;
     element.classList.remove('drag-over');
 
-    if (!droppedFilePaths.length) {
-      showStatus('No se detectaron archivos válidos para subir.', 'error');
-      return;
-    }
-
     if (typeof onDrop === 'function') {
-      await onDrop(droppedFilePaths);
+      await onDrop(selection);
     }
   });
 }

@@ -59,19 +59,21 @@ async function run(){
   assert.ok(rendererLogs.some(x=>x.includes('window.error')));assert.ok(!rendererLogs.join('\n').includes(canary));
   const login=await js(`driveShare['google-login'](false)`);assert.deepEqual(login,{email:'test@example.invalid'});assert.equal(opened.length,1);
   await js(`window.state=driveShare['analysis-progress-load']()`);
-  await js(`(async()=>{window.s=(await window.state).scope;const [t]=await driveShare['select-file']();window.t=t;await driveShare['analysis-progress-save'](s,'q',{filePath:t,status:'En cola'});window.hash=await driveShare['calculate-file-hash'](t,'example.pdf','application/pdf','q');})()`);
+  await js(`(async()=>{window.s=(await window.state).scope;const {tickets:[t]}=await driveShare['select-file']();window.t=t;await driveShare['analysis-progress-save'](s,'q',{filePath:t,status:'En cola'});window.hash=await driveShare['calculate-file-hash'](t,'example.pdf','application/pdf','q');})()`);
   assert.ok(!(await js('t')).includes(profile));
   await assert.rejects(js(`driveShare['calculate-file-hash'](${JSON.stringify(doc)},'example.pdf','application/pdf','q')`));
   const res=await js(`driveShare['upload-file'](t,'target',{scope:s,queueId:'q',mimeType:'application/pdf',...hash})`);assert.equal(res.file.id,'reserved');
   // The isolated preload resolves disk-backed Files only on a trusted drop. The
-  // UI callback only receives tickets; a DOM-constructed drop never calls it.
-  await js(`window.dropped=[];driveShare.onFilesDropped((id,files)=>dropped.push([id,files]));const zone=document.querySelector('#upload-drop-zone-files');zone.dispatchEvent(new DragEvent('drop',{bubbles:true,dataTransfer:new DataTransfer()}));`);
+  // UI receives tickets and a basename-only report; a synthetic drop never calls it.
+  await js(`window.dropped=[];driveShare.onFilesDropped((id,{tickets,omitted})=>dropped.push([id,tickets,omitted]));const zone=document.querySelector('#upload-drop-zone-files');zone.dispatchEvent(new DragEvent('drop',{bubbles:true,dataTransfer:new DataTransfer()}));`);
   assert.deepEqual(await js('dropped'),[]);
   const xy=await js(`document.getElementById('upload-drop-modal').classList.add('active');const box=document.querySelector('#upload-drop-zone-files').getBoundingClientRect();({x:box.x+5,y:box.y+5})`);
   const dbg=win.webContents.debugger;dbg.attach('1.3');
-  try {for(const type of ['dragEnter','dragOver','drop']) await dbg.sendCommand('Input.dispatchDragEvent',{type,...xy,data:{items:[],files:[doc],dragOperationsMask:1}});} finally {dbg.detach();}
+  const zip=path.join(profile,'historico.ZIP');fs.writeFileSync(zip,'');
+  try {for(const type of ['dragEnter','dragOver','drop']) await dbg.sendCommand('Input.dispatchDragEvent',{type,...xy,data:{items:[],files:[doc,zip],dragOperationsMask:1}});} finally {dbg.detach();}
   for(let i=0;i<100 && !(await js('dropped.length'));i++) await new Promise(r=>setTimeout(r,25));
   const drops=await js('dropped');assert.equal(drops[0][0],'upload-drop-zone-files');assert.match(drops[0][1][0],/^selection\//);
+  assert.deepEqual(drops[0][2],{count:1,names:['historico.ZIP'],hasZip:true});
   await js(`driveShare['analysis-progress-save'](s,'cancel-q',{filePath:dropped[0][1][0]})`);
   await js(`driveShare['upload-file'](dropped[0][1][0],'target',{scope:s,queueId:'cancel-q',mimeType:'application/pdf',...hash})`);
   fs.unlinkSync(doc);

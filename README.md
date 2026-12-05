@@ -7,6 +7,7 @@ Aplicación de escritorio Electron para gestionar facturas y albaranes con Googl
 - Login con Google mediante el backend.
 - Navegación y búsqueda de archivos/carpetas en Google Drive.
 - Subida única de documentos: se pueden mezclar facturas y albaranes y la IA identifica cada tipo automáticamente.
+- Al arrastrar archivos o elegir una carpeta, se recorren sus subcarpetas. Si hay extensiones no admitidas, un único aviso muestra cuántos archivos entraron en la cola y cuántos se omitieron, con hasta cinco nombres. Los ZIP no se abren: descomprímelos primero para incluir sus documentos. El aviso no detiene la cola.
 - Envío de documentos al backend para análisis asíncrono con IA.
 - Polling de jobs y cancelación de elementos en cola.
 - **Acción necesaria** distingue las decisiones sobre duplicados, los archivos que hay que recuperar y las subidas pendientes de reanudar del aviso final de la cola. Si el sistema no muestra el aviso de escritorio, la indicación sigue en la aplicación.

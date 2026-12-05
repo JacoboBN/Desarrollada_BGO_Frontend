@@ -120,7 +120,7 @@ test('el planificador de interfaz termina y guarda cada documento antes de inici
   const paths = Array.from({ length: 100 }, (_, i) => `documento-${i}.pdf`);
   const events = [];
   const context = vm.createContext({
-    expandPathsRecursively: value => value,
+    renderSelectionNotice: (accepted, omitted) => {assert.equal(accepted,100);assert.equal(omitted.count,0);},
     queueUploadsAsWaiting: (folder, values) => values.map(filePath => ({ filePath })),
     progressWriteTail: Promise.resolve(),
     enqueueUploadFlow: task => task(),
@@ -134,7 +134,7 @@ test('el planificador de interfaz termina y guarda cada documento antes de inici
     }
   });
   vm.runInContext(`${source.slice(start, end)}\nthis.run = scheduleUploadFlow;`, context);
-  await context.run('Albaranes', paths);
+  await context.run('Albaranes', { tickets:paths, omitted:{count:0} });
   assert.deepEqual(events, paths.flatMap(file => [`inicio:${file}`, `guardado:${file}`]));
 });
 

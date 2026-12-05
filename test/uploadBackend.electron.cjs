@@ -27,7 +27,7 @@ setTimeout(()=>app.exit(2),40000).unref();
   require('../main');const win=await ready;assert.ok(win instanceof BrowserWindow);assert.equal(win.webContents.getLastWebPreferences().sandbox,true);
   const js=source=>win.webContents.executeJavaScript(source);
   const {scope,key}=await js(`(async()=>{
-    const {scope}=await driveShare['analysis-progress-load']();const [ticket]=await driveShare['select-file']();
+    const {scope}=await driveShare['analysis-progress-load']();const {tickets:[ticket]}=await driveShare['select-file']();
     const key=${JSON.stringify(mode==='expiry'?'electron-upload':'qa-'+mode)};await driveShare['analysis-progress-save'](scope,key,{filePath:ticket,status:'En cola'});
     const hash=await driveShare['calculate-file-hash'](ticket,'document.txt','text/plain',key);
     window.qaSend=()=>driveShare['upload-file'](ticket,'folder',{scope,queueId:key,mimeType:'text/plain',...hash});

@@ -34,7 +34,7 @@ test('hashes duplicados, selecciones duplicadas y falta de huella no se empareja
 });
 test('reinicio: autorización individual por cuenta y trabajo, snapshot del contenido y rechazo de cambios',async t=>{
   const {s,store,file,authority,access,progress}=await fixture(t);const p=await file('factura.pdf','original');
-  const [ticket]=await authority.issue(s,[p]);const q=access();assert.throws(()=>q.save(s,'bad',{filePath:p}));
+  const {tickets:[ticket]}=await authority.issue(s,[p]);const q=access();assert.throws(()=>q.save(s,'bad',{filePath:p}));
   q.save(s,'ok',{filePath:ticket});assert.throws(()=>q.save(s,'replay',{filePath:ticket}));
   const restarted=createAuthority(store);assert.throws(()=>restarted.grant('other','ok',ticket));
   const noDialog=()=>assert.fail('No abrir selector');assert.deepEqual(await access(restarted).recover(s,noDialog,['ok']).then(x=>x.items.map(i=>i.queueId)),['ok']);
