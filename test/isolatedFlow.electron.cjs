@@ -30,6 +30,10 @@ axios.defaults.adapter=async config=>{
     case '/drive/create-folder':data={folderId:'folder-id',folderName:'Nueva'};break;
     case '/drive/list-folders':data={folders:[]};break;
     case '/drive/delete-file':assert.equal(JSON.parse(config.data).fileId,'reserved');data={success:true};break;
+    case '/documents/check-duplicate': {
+      const {originalName}=JSON.parse(config.data);
+      throw Object.assign(Error('fixture'),{response:{status:originalName==='temporary.pdf'?429:413,data:{}}});
+    }
     case '/drive/reserve':data={driveId:'reserved'};break;
     case '/drive/reserved/status':data={file:confirmed?{id:'reserved'}:null};break;
     case '/drive/reserved/upload':{
@@ -61,6 +65,9 @@ async function run(){
   await js(`window.state=driveShare['analysis-progress-load']()`);
   await js(`(async()=>{window.s=(await window.state).scope;const {tickets:[t]}=await driveShare['select-file']();window.t=t;await driveShare['analysis-progress-save'](s,'q',{filePath:t,status:'En cola'});window.hash=await driveShare['calculate-file-hash'](t,'example.pdf','application/pdf','q');})()`);
   assert.ok(!(await js('t')).includes(profile));
+  for (const [file,recoverable] of [['temporary.pdf',true],['oversize.pdf',false]]) {
+    assert.equal(await js(`api['check-duplicate-file']({...hash,originalName:${JSON.stringify(file)}}).then(()=>null,e=>e.recoverable)`),recoverable);
+  }
   await assert.rejects(js(`driveShare['calculate-file-hash'](${JSON.stringify(doc)},'example.pdf','application/pdf','q')`));
   const res=await js(`driveShare['upload-file'](t,'target',{scope:s,queueId:'q',mimeType:'application/pdf',...hash})`);assert.equal(res.file.id,'reserved');
   // The isolated preload resolves disk-backed Files only on a trusted drop. The
@@ -94,7 +101,7 @@ async function run(){
   await modal.webContents.executeJavaScript(`document.querySelector('#ok').click()`);assert.equal(await answer,'folder-id');
   const remoteCount=calls.length;
   const before=await js(`driveShare['analysis-progress-item'](s,'q')`);
-  await js(`restoreQueueProgress({scope:s,items:[{queueId:'q',fileName:'done.pdf',status:'Completado'},
+  await js(`restoreQueueProgress({scope:s,items:[{queueId:'q',fileName:'done.pdf',status:'Completado',uploadedAt:new Date(2026,1,3,7,5).getTime(),processedAt:new Date(2026,1,3,13,9).getTime()},
     {queueId:'e',fileName:'error.pdf',status:'Error'}, {queueId:'c',fileName:'cancel.pdf',status:'Cancelado'},
     {queueId:'p',fileName:'pending.pdf',needsLocal:true}]});
     window.names=()=>Array.from(queueList.querySelectorAll('.file-name'),e=>e.textContent);
@@ -118,6 +125,7 @@ async function run(){
   await js(`hideDoneBtn.click(); showDoneBtn.click();`);
   await js(`driveShare['get-app-version']()`);
   assert.deepEqual(await js('names()'),['pending.pdf','cancel.pdf','error.pdf','done.pdf']);
+  assert.equal(await js(`queueList.querySelector('.queue-item:last-child .queue-dates').textContent`),'Subido: 03/02/2026 07:05 · Procesado: 03/02/2026 13:09');
   assert.equal(notices.filter(n=>n.title==='Tareas completadas').length,1);
   assert.equal(calls.length,remoteCount);
   require('electron-updater').autoUpdater.logger.error(canary,{headers:{Authorization:canary}});

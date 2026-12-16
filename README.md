@@ -10,6 +10,8 @@ Aplicación de escritorio Electron para gestionar facturas y albaranes con Googl
 - Al arrastrar archivos o elegir una carpeta, se recorren sus subcarpetas. Si hay extensiones no admitidas, un único aviso muestra cuántos archivos entraron en la cola y cuántos se omitieron, con hasta cinco nombres. Los ZIP no se abren: descomprímelos primero para incluir sus documentos. El aviso no detiene la cola.
 - Envío de documentos al backend para análisis asíncrono con IA.
 - Polling de jobs y cancelación de elementos en cola.
+- En la cola, **Reanudar** continúa el mismo documento tras un fallo temporal. Los errores definitivos y las operaciones con resultado incierto que podrían duplicar una extracción no ofrecen ese botón. Los errores recuperables esperan una acción manual incluso al reabrir la aplicación.
+- **Subido** indica cuándo se confirmó el archivo en Drive (se usa su fecha de creación cuando está disponible); **Procesado**, cuándo terminó correctamente el flujo del documento. Ambas fechas se muestran en hora local, `DD/MM/AAAA HH:mm`. Un guion indica que la fecha aún no existe o no se registró en esa versión.
 - **Acción necesaria** distingue las decisiones sobre duplicados, los archivos que hay que recuperar y las subidas pendientes de reanudar del aviso final de la cola. Si el sistema no muestra el aviso de escritorio, la indicación sigue en la aplicación.
 - **Ocultar completados de esta vista** solo oculta las filas que ya han terminado correctamente. **Mostrar ocultos** las recupera. Esta preferencia es local a la cuenta y al equipo; no cancela trabajos ni borra documentos de Drive, del disco o del historial.
 - Persistencia de las extracciones de IA en PostgreSQL y comparación de facturas contra albaranes por totales desde la base de datos.

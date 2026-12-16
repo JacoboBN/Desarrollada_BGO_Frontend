@@ -1,4 +1,11 @@
-const api = window.driveShare;
+const api = {...window.driveShare};
+for (const [op, invoke] of Object.entries(api.queueOperations)) {
+  api[op] = async (...args) => {
+    const reply = await invoke(...args);
+    if (!reply.ok) throw Object.assign(new Error(reply.message), {recoverable:reply.recoverable === true});
+    return reply.value;
+  };
+}
 const TERMINAL_STATUSES = new Set(['Completado', 'Error', 'Cancelado']);
 let progressScope = null;
 let progressWriteTail = Promise.resolve();
@@ -6,7 +13,15 @@ let progressWriteTail = Promise.resolve();
 function saveQueueProgress(queueId, patch) {
   if (!progressScope) return Promise.resolve();
   const scope = progressScope;
-  progressWriteTail = progressWriteTail.then(() => api['analysis-progress-save'](scope, queueId, patch));
+  progressWriteTail = progressWriteTail.then(async () => {
+    const dates = await api['analysis-progress-save'](scope, queueId, patch);
+    const item = scope === progressScope && uploadQueue.get(queueId);
+    if (item && dates && (item.uploadedAt !== dates.uploadedAt || item.processedAt !== dates.processedAt)) {
+      item.uploadedAt = dates.uploadedAt;
+      item.processedAt = dates.processedAt;
+      renderQueue();
+    }
+  });
   // Conservar el rechazo para detener el lote antes del siguiente documento.
   progressWriteTail.catch(error => showStatus('No se pudo guardar el progreso de la cola.', 'error', error.message));
   return progressWriteTail;
@@ -25,11 +40,13 @@ function restoreQueueProgress(saved) {
   selectedQueueIds.clear();
   const pending = [];
   for (const item of saved.items) {
+    const needsResume = item.retryRemote || item.status === 'Pendiente de reanudar';
     uploadQueue.set(item.queueId, {
-      fileName: item.fileName, needsLocal:item.needsLocal, status: item.needsLocal ? 'Pendiente de archivo' : item.retryRemote ? 'Pendiente de reanudar' : TERMINAL_STATUSES.has(item.status) ? item.status : 'En cola',
+      fileName: item.fileName, needsLocal:item.needsLocal, status: item.needsLocal ? 'Pendiente de archivo' : needsResume ? 'Pendiente de reanudar' : TERMINAL_STATUSES.has(item.status) ? item.status : 'En cola',
+      uploadedAt:item.uploadedAt,processedAt:item.processedAt,
       error: item.error || null, steps: DEFAULT_QUEUE_STEPS
     });
-    if (!item.needsLocal && !item.retryRemote && !TERMINAL_STATUSES.has(item.status) && item.filePath) pending.push(item);
+    if (!item.needsLocal && !needsResume && !TERMINAL_STATUSES.has(item.status) && item.filePath) pending.push(item);
   }
   renderQueue();
   if (pending.length) {
@@ -156,10 +173,12 @@ let currentUploadTargetFolder = null;
 let uploadFlowTail = Promise.resolve();
 let activeUploadFlows = 0;
 
-function formatDuplicateDate(value) {
-  if (!value) return '';
+function formatDocumentDate(value) {
+  if (value == null || value === '') return '';
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('es-ES');
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(date.getDate())}/${pad(date.getMonth()+1)}/${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function showDuplicateProcessedConfirm(fileName, duplicateInfo = {}) {
@@ -178,7 +197,7 @@ function showDuplicateProcessedConfirm(fileName, duplicateInfo = {}) {
     if (documentInfo.documentType) {
       details.push(`Tipo detectado: ${documentInfo.documentType}`);
     }
-    const processedAt = formatDuplicateDate(documentInfo.createdAt || documentInfo.updatedAt);
+    const processedAt = formatDocumentDate(documentInfo.createdAt || documentInfo.updatedAt);
     if (processedAt) details.push(`Procesado: ${processedAt}`);
 
     duplicateConfirmMessage.textContent = `El archivo ${fileName} ya se ha procesado, ¿desea procesarlo otra vez?`;
@@ -2721,6 +2740,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
           folderError?.message || String(folderError || '')
         );
         console.warn('No se pudieron crear carpetas estándar:');
+        throw folderError;
       }
       const docType = 'auto';
       const parentFolder = await findFolderByName('Albaranes', true);
@@ -2813,7 +2833,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
           // The main process already persisted the confirmed Drive response.
           updateQueueStep(queueId, 'Drive confirmado');
         } catch (error) {
-          markQueueError(queueId, error.message || 'Error desconocido', true);
+          markQueueError(queueId, error.message || 'Error desconocido', error.recoverable === true);
           showStatus(`Error al subir ${fileName}: ${error.message}`, 'error');
         }
       }
@@ -3212,7 +3232,7 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
     uiLog('error', 'uploadFilesToFolder:error', serializeUiError(error));
     for (const item of selectedFilePaths || []) {
       if (item?.queueId && !TERMINAL_QUEUE_STATUSES.has(uploadQueue.get(item.queueId)?.status)) {
-        markQueueError(item.queueId, error.message || 'Error al preparar documento', true);
+        markQueueError(item.queueId, error.message || 'Error al preparar documento', error.recoverable === true);
       }
     }
     showStatus('Error al subir archivo: ' + error.message, 'error');
@@ -3495,7 +3515,7 @@ async function findFolderByName(targetName, rootOnly = false) {
     return folders.find(f => (f.name || '').toLowerCase() === targetName.toLowerCase()) || null;
   } catch (err) {
     console.error('Error buscando carpeta:');
-    return null;
+    throw err;
   }
 }
 
@@ -3513,7 +3533,7 @@ async function getOrCreateNoProcesadoFolder(parentId) {
     return noProcesado;
   } catch (error) {
     console.error('Error obteniendo/creando No procesado:');
-    throw new Error('Error al encontrar o crear carpeta No procesado');
+    throw error;
   }
 }
 
@@ -4283,6 +4303,7 @@ async function resumeQueueItems(entries) {
       const saved = await api['analysis-progress-item'](scope, id);
       if (!isCurrent() || item.status !== 'Pendiente de reanudar') continue;
       if (!saved) throw new Error('Reautentica la misma cuenta');
+      if (saved.status === 'Error') {markQueueError(id,saved.error);continue;}
       if (saved.retryRemote) throw new Error('No se pudo verificar Drive. Reintenta cuando haya conexión.');
       if (saved.needsLocal) {
         item.needsLocal = true;
@@ -4522,6 +4543,10 @@ function renderQueue() {
     }
 
     wrapper.appendChild(headerRow);
+    const dates = document.createElement('div');
+    dates.className = 'queue-dates';
+    dates.textContent = `Subido: ${formatDocumentDate(item.uploadedAt) || '—'} · Procesado: ${formatDocumentDate(item.processedAt) || '—'}`;
+    wrapper.appendChild(dates);
     wrapper.appendChild(statusRow);
 
     queueList.appendChild(wrapper);

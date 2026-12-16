@@ -65,12 +65,44 @@ function mainFunction(name, next, mocks) {
   const context = vm.createContext(mocks);
   if(name==='pollJobResult'){
     context.assertScope=()=>{};context.activeProgressScope='org';
-    for(const [first,after] of [['async function readJob(', 'async function pollJobResult('],['function uploadCredentials(', 'async function postReservedJSON(']])
+    for(const [first,after] of [['async function readJob(', 'async function pollJobResult('],['function uploadCredentials(', 'async function postReservedJSON('],['function jobAllowsResume(', 'async function postWithRetry(']])
       vm.runInContext(mainSource.slice(mainSource.indexOf(first),mainSource.indexOf(after)),context);
   }
   vm.runInContext(`${mainSource.slice(start, end)}\nthis.run = ${name};`, context);
   return context.run;
 }
+
+test('fechas de hitos: no se inventan al encolar ni se sustituyen al reanudar', () => {
+  const store=memoryStore(), progress=createAnalysisProgress(store);
+  const save=patch=>progress.save('org','doc',patch);
+  assert.equal(save({status:'Subiendo'}).uploadedAt,undefined);
+  const createdTime='2026-04-03T08:05:00Z';
+  assert.equal(save({preparedItem:{uploadedFileId:'d',uploadResult:{file:{createdTime}}}}).uploadedAt,Date.parse(createdTime));
+  assert.equal(save({status:'Pendiente de reanudar'}).processedAt,undefined);
+  assert.equal(save({analysisResult:{success:true}}).processedAt,undefined);
+  const done=save({status:'Completado'});
+  assert.ok(Number.isFinite(done.processedAt));
+  save({status:'Completado'});
+  const restored=createAnalysisProgress(store).get('org','doc');
+  assert.equal(restored.uploadedAt,Date.parse(createdTime));
+  assert.equal(restored.processedAt,done.processedAt);
+});
+
+test('polling respeta la decisión del backend sobre reanudar el mismo job',async()=>{
+  for (const retryable of [true,false]) {
+    const progress=createAnalysisProgress(memoryStore());
+    progress.save('org','doc',{jobId:'original'});
+    const job={status:'error',retryable,error:retryable?'DOCUMENT_MEMORY_BUSY: memoria ocupada':'DOCUMENT_SOURCE_PENDING: sin origen seguro'};
+    const poll=mainFunction('pollJobResult','async function moveDriveFileWithBackoff',{
+      JOB_POLL_INTERVAL_MS:1,JOB_POLL_MAX_ATTEMPTS:1,DEFAULT_TIMEOUT_MS:1,BACKEND_URL:'test',store:{get:()=> 'session'},
+      sleep:async()=>{},mainLog:()=>{},axios:{get:async()=>({data:job})},queueStepForJob,analysisProgress:progress,emitToRenderer:()=>{}
+    });
+    await assert.rejects(poll('original',{scope:'org',queueId:'doc'}),{message:job.error});
+    const row=progress.get('org','doc');
+    assert.equal(row.jobId,'original');assert.equal(row.resumeJob===true,retryable);
+    assert.equal(row.status,retryable?'Pendiente de reanudar':'Error');
+  }
+});
 
 test('polling real: pending no analiza, processing sí y done guarda antes de devolver', async () => {
   const jobs = [{ status: 'pending' }, { status: 'processing' }, { status: 'done', result: { analysis: 'ok' } }];

@@ -10,6 +10,12 @@ if (process.isMainFrame) {
     return reply.value;
   }
   for (const op of operations) api[op] = (...args) => invoke(op,...args);
+  // Error properties do not survive contextBridge. For queue operations pass
+  // the existing plain-data IPC envelope, never a renderer-supplied channel.
+  api.queueOperations = {};
+  for (const op of ['upload-file','check-duplicate-file','analyze-files-batch','ensure-standard-folders','list-contents','create-folder','compare-invoice-database','compare-selected-invoices-database','move-file']) {
+    api.queueOperations[op] = (...args) => ipcRenderer.invoke(op,...args);
+  }
   api['queue-attention'] = (scope,reason) => invoke('queue-attention',scope,reason);
   for (const op of ['queue-event','startup-status','updater-status','queue-attention-open']) api['on-'+op] = callback => {
     const listener = (_,payload) => callback(payload); ipcRenderer.on(op,listener);

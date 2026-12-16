@@ -146,7 +146,7 @@ ipcMain.handle = (channel, listener) => {
       });
       // Electron logs rejected handlers (including stacks) independently of
       // electron-log. Deliver expected failures as data; preload rethrows.
-      return {ok:false,message:error instanceof Error ? error.message : 'Operación fallida'};
+      return {ok:false,recoverable:isRecoverableDocumentError(error),message:error instanceof Error ? error.message : 'Operación fallida'};
     }
   });
 };
@@ -1368,7 +1368,7 @@ async function analyzeFileWithBackendIA(filePath, mimeType = '', originalName = 
         // The retry itself can lose its reply. Poll first: never rewind a job
         // that already resumed, completed, or requires manual review.
         const {data:job}=await readJob(saved.jobId,uploadCredentials(scope, sessionId));
-        if (job.status==='error' && /^DOCUMENT_(AUTH_REQUIRED|SOURCE_PENDING):/.test(job.error)) await postReservedJSON(`/job/${saved.jobId}/retry`, {}, scope);
+        if (job.status==='error' && jobAllowsResume(job)) await postReservedJSON(`/job/${saved.jobId}/retry`, {}, scope);
         analysisProgress.save(scope,queueId,{resumeJob:false});
       }
       return await pollJobResult(saved.jobId, { sessionId, queueId, scope });
@@ -1385,7 +1385,7 @@ async function analyzeFileWithBackendIA(filePath, mimeType = '', originalName = 
       ? await postReservedJSON('/analyze/document/auto/reserved', { ...fields, driveId:p.sourceDriveFileId, targetFolderId:p.sourceDriveFromFolderId, queueId }, scope)
       : await submitDocument({url:fileEndpoint,fields,filePath,mimeType,originalName,queueId,
         retryUncertain:true, ...uploadCredentials(scope, sessionId)});
-    if (p.reservedDrive && !directResponse?.data?.job_id) throw new Error('No se confirmó el job; se conserva el ID de Drive');
+    if (p.reservedDrive && !directResponse?.data?.job_id) throw Object.assign(new Error('No se confirmó el job; se conserva el ID de Drive'),{recoverable:true});
 
     // Flujo asíncrono (nuevo): el backend devuelve { job_id } inmediatamente
     if (directResponse?.data?.job_id) {
@@ -1537,6 +1537,17 @@ function isRetryableError(error) {
   );
 }
 
+function isRecoverableDocumentError(error) {
+  if (typeof error?.recoverable === 'boolean') return error.recoverable;
+  return Boolean(isRetryableError(error) || error?.response?.status === 401 ||
+    (!error?.response && ['ENOTFOUND','ECONNREFUSED','EAI_AGAIN','ERR_NETWORK','EPIPE'].includes(error?.code)));
+}
+
+function jobAllowsResume(job) {
+  // Older backends only returned the reason; never override an explicit false.
+  return job.retryable ?? /^DOCUMENT_(AUTH_REQUIRED|SOURCE_PENDING):/.test(job.error);
+}
+
 async function postWithRetry(url, data, options = {}) {
   const retries = options.retries ?? 3;
   const delayMs = options.delayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
@@ -1632,7 +1643,7 @@ async function pollJobResult(jobId, options = {}) {
 
       const job = response.data;
       if (job.status === 'done' && !job.result?.analysis) throw Object.assign(new Error('El job no contiene un resultado válido'), {jobError:true});
-      if (job.status === 'error' && /^DOCUMENT_(AUTH_REQUIRED|SOURCE_PENDING):/.test(job.error) && options.scope && options.queueId) {
+      if (job.status === 'error' && jobAllowsResume(job) && options.scope && options.queueId) {
         analysisProgress.save(options.scope,options.queueId,{resumeJob:true,status:'Pendiente de reanudar',error:job.error});
         throw Object.assign(new Error(job.error),{jobError:true,recoverable:true});
       }
@@ -1692,7 +1703,7 @@ async function pollJobResult(jobId, options = {}) {
     }
   }
 
-  throw new Error(`Timeout esperando resultado del job ${jobId} (${maxAttempts * intervalMs / 1000}s)`);
+  throw Object.assign(new Error(`Timeout esperando resultado del job ${jobId} (${maxAttempts * intervalMs / 1000}s)`),{recoverable:true});
 }
 
 async function moveDriveFileWithBackoff(fileId, addParents = [], removeParents = []) {
@@ -1789,7 +1800,7 @@ async function analyzeFilesWithBackendIABatch(items = [], docType = 'albaran', s
       if (scope && queueId) analysisProgress.save(scope, queueId, { analysisResult: result });
       results.push(result);
     } catch (error) {
-      const recoverable = !error.cancelled && (error.recoverable || (item.postProcess?.reservedDrive && !error.jobError && ![400,403,409,413].includes(error.response?.status)));
+      const recoverable = !error.cancelled && (error.recoverable === true || (!error.jobError && item.postProcess?.reservedDrive === true && isRecoverableDocumentError(error)));
       const detail = error.response?.data?.error || error.message || String(error);
       const message = recoverable ? `Drive confirmado. ${detail}. Reanuda la misma selección.` : detail;
       if (scope && queueId) {
@@ -2019,7 +2030,10 @@ let activeProgressScope = null;
 const fileAuthority=createAuthority(new Store({name:'document-read-grants'}));
 function assertScope(s) { if(!s || s!==activeProgressScope || !store.get('sessionId')) throw Error('Cuenta o cola no autorizada'); }
 const queueAccess=require('./lib/queueAccess').createQueueAccess({progress:analysisProgress,authority:fileAuthority,assertScope,
-  lookup:async (s,{driveId,queueId,fileSha256,targetFolderId})=>(await postReservedJSON('/drive/reserved/status',{driveId,queueId,fileSha256,targetFolderId},s)).data.file});
+  lookup:async (s,{driveId,queueId,fileSha256,targetFolderId})=>{
+    try {return (await postReservedJSON('/drive/reserved/status',{driveId,queueId,fileSha256,targetFolderId},s)).data.file;}
+    catch(e){throw Object.assign(Error(e.response?.data?.error || e.message),{recoverable:isRecoverableDocumentError(e)});}
+  }});
 async function queueViews(s) { const items=[]; for(const row of analysisProgress.list(s)) items.push(await queueAccess.view(s,row)); return items; }
 let recovering=false;
 ipcMain.handle('recover-pending',async (_,s,ids)=>{
@@ -2384,7 +2398,9 @@ ipcMain.handle('upload-file', async (event, filePath, targetFolderId = null, sel
       });
     } catch (e) {
       if (controller.signal.aborted) throw Error('Subida cancelada');
-      throw new Error(`Subida pendiente de confirmar (${e.response?.data?.error || e.code || e.message}). Reanuda la misma selección, no la vuelvas a añadir.`);
+      const detail=e.response?.data?.error || e.code || e.message;
+      if (!isRecoverableDocumentError(e)) throw new Error(detail);
+      throw Object.assign(new Error(`Subida pendiente de confirmar (${detail}). Reanuda la misma selección, no la vuelvas a añadir.`),{recoverable:true});
     } finally { sendingReservedFiles.delete(sendingKey); }
   }
   throw Error('Se requiere un archivo autorizado de la cola');
@@ -2438,7 +2454,7 @@ ipcMain.handle('list-contents', async (event, folderId = null) => {
     return response.data;
   } catch (error) {
     console.error('Error listando contenido:');
-    return { files: [], folderId: null };
+    throw error;
   }
 });
 
@@ -2557,7 +2573,7 @@ ipcMain.handle('compare-invoice-database', async (event, payload = {}) => {
     }, { timeout: 60000, retries: 1 });
     return response.data;
   } catch (error) {
-    throw new Error(error.response?.data?.error || error.message || 'No se pudo comparar la factura por base de datos');
+    throw Object.assign(new Error(error.response?.data?.error || error.message || 'No se pudo comparar la factura por base de datos'),{recoverable:isRecoverableDocumentError(error)});
   }
 });
 
@@ -2572,7 +2588,7 @@ ipcMain.handle('compare-selected-invoices-database', async (event, payload = {})
     }, { timeout: 60000, retries: 1 });
     return response.data;
   } catch (error) {
-    throw new Error(error.response?.data?.error || error.message || 'No se pudieron comparar las facturas seleccionadas por base de datos');
+    throw Object.assign(new Error(error.response?.data?.error || error.message || 'No se pudieron comparar las facturas seleccionadas por base de datos'),{recoverable:isRecoverableDocumentError(error)});
   }
 });
 
@@ -2650,7 +2666,7 @@ ipcMain.handle('create-folder', async (event, name, parentId = null) => {
     return response.data;
   } catch (error) {
     console.error('Error creando carpeta:');
-    throw new Error(error.response?.data?.error || 'Error al crear carpeta');
+    throw Object.assign(new Error(error.response?.data?.error || 'Error al crear carpeta'),{recoverable:isRecoverableDocumentError(error)});
   }
 });
 
@@ -3072,7 +3088,7 @@ ipcMain.handle('move-file', async (event, fileId, addParents = [], removeParents
     return await moveDriveFileWithBackoff(fileId, addList, removeList);
   } catch (error) {
     console.error('Error moviendo archivo:');
-    throw new Error(error.response?.data?.error || 'Error al mover archivo');
+    throw Object.assign(new Error(error.response?.data?.error || 'Error al mover archivo'),{recoverable:isRecoverableDocumentError(error)});
   }
 });
 
