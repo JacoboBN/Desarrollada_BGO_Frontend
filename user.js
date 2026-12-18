@@ -2948,9 +2948,28 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
             if (detectedDocType === 'factura') {
               try {
                 updateQueueStep(item.queueId, 'Comparando');
-                const comparison = await api['compare-invoice-database']({
-                  driveFileId: item.uploadedFileId || null
-                });
+                const saved = analysisResult.raw?.persistence?.invoice;
+                const processed = analysisResult.raw?.processedFile;
+                if (!saved?.id || !item.uploadedFileId || saved.drive_file_id !== item.uploadedFileId ||
+                    processed?.invoiceId !== saved.id || processed.driveFileId !== item.uploadedFileId ||
+                    processed.fileSha256 !== item.fileSha256) {
+                  throw new Error('La factura guardada no corresponde a la subida confirmada');
+                }
+                const comparison = await api['compare-invoice-database']({ invoiceId: saved.id });
+                if (comparison?.invoice?.id !== saved.id || !comparison.invoice.driveFileId) {
+                  throw new Error('La comparación no corresponde a la factura guardada');
+                }
+                // Another job may have published the same invoice while we were polling.
+                if (comparison.invoice.driveFileId !== item.uploadedFileId) {
+                  const active = await api['check-duplicate-file']({ fileSha256: item.fileSha256 });
+                  if (!active?.duplicate || active.document?.invoiceId !== saved.id ||
+                      active.document.driveFileId !== comparison.invoice.driveFileId) {
+                    throw new Error('La referencia de Drive no corresponde a la factura comparada');
+                  }
+                  updateQueueStep(item.queueId, 'Finalizado');
+                  showStatus(`${item.fileName} tiene otra copia activa. Se conserva esta subida sin moverla.`, 'success');
+                  continue;
+                }
                 const result = comparison?.result || {};
                 if (result.pending || result.needsReview) {
                   try {
