@@ -441,17 +441,16 @@ function formatAlbaranesListLabel(items = []) {
   return normalized.join(', ');
 }
 
-async function sendMissingAlbaranesAlertForPendingFactura({
-  item = null,
-  analysisText = '',
-  expectedAlbaranes = [],
-  missingAlbaranes = [],
-  availableAlbaranes = []
-} = {}) {
-  const recipientEmail = await getCurrentSessionEmail();
-  const facturaRef = getFacturaReferenceForEmail(analysisText, item?.fileName || 'XX');
+async function sendMissingAlbaranesAlertForPendingFactura(comparison = {}) {
+  const { invoice, result } = comparison;
+  if (!invoice?.id || result?.pending !== true || result.needsReview) return;
+  const { expectedAlbaranes, missingAlbaranes, matchedAlbaranes } = result;
+  if (!Array.isArray(missingAlbaranes) || !missingAlbaranes.some(n => String(n || '').trim())) return;
+
+  const fileName = invoice.sourceFileName || 'N/A';
+  const facturaRef = invoice.invoiceNumber || fileName;
   const expectedLabel = formatAlbaranesListLabel(expectedAlbaranes);
-  const availableLabel = formatAlbaranesListLabel(availableAlbaranes);
+  const availableLabel = formatAlbaranesListLabel(matchedAlbaranes);
   const missingLabel = formatAlbaranesListLabel(missingAlbaranes);
 
   const subject = `ℹ️ Factura procesada: faltan documentos relacionados (${facturaRef})`;
@@ -459,7 +458,7 @@ async function sendMissingAlbaranesAlertForPendingFactura({
     'AVISO: FALTAN DOCUMENTOS RELACIONADOS PARA LA COMPARACIÓN',
     '',
     `Factura: ${facturaRef}`,
-    `Nombre archivo factura: ${item?.fileName || 'N/A'}`,
+    `Nombre archivo factura: ${fileName}`,
     `Albaranes esperados: ${expectedLabel}`,
     `Albaranes disponibles: ${availableLabel}`,
     `Albaranes faltantes: ${missingLabel}`,
@@ -474,7 +473,7 @@ async function sendMissingAlbaranesAlertForPendingFactura({
 
       <div style="background:#f8f9fb; border:1px solid #e6e9ef; border-radius:8px; padding:12px; margin-bottom:12px;">
         <p style="margin:0 0 6px;"><strong>Factura:</strong> <strong>${escapeHtml(facturaRef)}</strong></p>
-        <p style="margin:0 0 6px;"><strong>Nombre archivo factura:</strong> <strong>${escapeHtml(item?.fileName || 'N/A')}</strong></p>
+        <p style="margin:0 0 6px;"><strong>Nombre archivo factura:</strong> <strong>${escapeHtml(fileName)}</strong></p>
         <p style="margin:0 0 6px;"><strong>Albaranes esperados:</strong> <strong>${escapeHtml(expectedLabel)}</strong></p>
         <p style="margin:0 0 6px;"><strong>Albaranes disponibles:</strong> <strong>${escapeHtml(availableLabel)}</strong></p>
         <p style="margin:0;"><strong>Albaranes faltantes:</strong> <strong>${escapeHtml(missingLabel)}</strong></p>
@@ -485,8 +484,14 @@ async function sendMissingAlbaranesAlertForPendingFactura({
     </div>
   `;
 
-  await api['send-email']({
-    to: recipientEmail,
+  return sendDedupedEmail({
+    notificationType: 'comparison_mismatch',
+    documentType: 'factura',
+    invoiceId: invoice.id,
+    sourceFileName: invoice.sourceFileName,
+    metadata: {
+      dedupeKey: { invoiceId: invoice.id, notification: 'missing_delivery_notes' }
+    },
     subject,
     text,
     html
@@ -2948,8 +2953,14 @@ async function uploadFilesToFolder(parentFolderName, selectedFilePaths = null) {
                 });
                 const result = comparison?.result || {};
                 if (result.pending || result.needsReview) {
+                  try {
+                    await sendMissingAlbaranesAlertForPendingFactura(comparison);
+                    showStatus(`${item.fileName} se ha procesado y queda en No comparado hasta que BBDD tenga los albaranes relacionados.`, 'success');
+                  } catch (emailError) {
+                    console.warn('No se pudo enviar aviso de albaranes faltantes.');
+                    showStatus(`No se pudo enviar el aviso de albaranes faltantes para ${item.fileName}.`, 'error');
+                  }
                   updateQueueStep(item.queueId, 'Finalizado');
-                  showStatus(`${item.fileName} se ha procesado y queda en No comparado hasta que BBDD tenga los albaranes relacionados.`, 'success');
                   continue;
                 }
 

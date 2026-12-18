@@ -17,7 +17,7 @@ Aplicación de escritorio Electron para gestionar facturas y albaranes con Googl
 - Persistencia de las extracciones de IA en PostgreSQL y comparación de facturas contra albaranes por totales desde la base de datos.
 - Comparación automática de documentos relacionados, independientemente del orden de subida; Drive solo representa su estado visual (`No procesado`, `No comparado`, `Documentos`).
 - Vista **Datos** en modo solo lectura para consultar facturas, albaranes, proveedores, pedidos y actividad reciente sin exponer identificadores ni campos técnicos.
-- Envío de emails de resultado mediante Gmail autenticado. Solo se notifica la comparación cuando una factura tiene todos sus albaranes relacionados: verde si no hay diferencias, amarillo si solo hay diferencias de 1 céntimo y rojo si existe alguna diferencia de 2 céntimos o más. La calidad documental clasifica campos como `mortal`, `critico`, `medio` o `indiferente`: el aviso `🚨` se reserva para número, total o referencias imprescindibles ausentes, o `confidence < 0.60`; los avisos no mortales no generan emails automáticos.
+- Envío de emails de resultado mediante Gmail autenticado. Si la base de datos confirma que faltan albaranes al procesar una factura, se envía un único aviso con los números pendientes. Se notifica el resultado de la comparación cuando una factura tiene todos sus albaranes relacionados: verde si no hay diferencias, amarillo si solo hay diferencias de 1 céntimo y rojo si existe alguna diferencia de 2 céntimos o más. La calidad documental clasifica campos como `mortal`, `critico`, `medio` o `indiferente`: el aviso `🚨` se reserva para número, total o referencias imprescindibles ausentes, o `confidence < 0.60`; los avisos no mortales no generan emails automáticos.
 - Actualización automática con `electron-updater` y releases de GitHub.
 - Módulo **PEDIR**: catálogo de productos de alimentación por categorías, cantidades según métrica, proveedores con contacto de pedidos, resumen y borradores de emails agrupados por proveedor antes de su envío individual por Gmail.
 
@@ -196,6 +196,8 @@ npm run test:document-quality
 ```
 
 Las zonas de subida de facturas y albaranes permanecen separadas. Una factura se intenta comparar al terminar su análisis; si faltan albaranes queda en `Facturas/No comparado`. Al analizar un albarán, PostgreSQL identifica exclusivamente las facturas que esperaban ese número y el frontend compara solo esas facturas; el reintento global de pendientes se conserva como fallback, no como paso automático de cada subida.
+
+El aviso de faltantes usa `/email/send-deduped` con `comparison_mismatch` y la clave `{ invoiceId, notification: "missing_delivery_notes" }` dentro de la organización. La lista de faltantes no forma parte de la clave. Los barridos de pendientes y la recepción parcial de albaranes no generan estos avisos. El correo de comparación final conserva su propia clave.
 
 Las notificaciones automáticas se registran y deduplican en PostgreSQL por organización. Por tanto, relanzar una comparación final con el mismo resultado no vuelve a enviar el mismo email, incluso desde otro equipo. Un error de Gmail se muestra en la cola, pero no bloquea el movimiento de documentos; el registro queda disponible para reintento en una ejecución posterior.
 
