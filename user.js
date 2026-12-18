@@ -3253,17 +3253,24 @@ function queueUploadsAsWaiting(parentFolderName, filePaths = []) {
 function renderSelectionNotice(accepted, omitted) {
   const notice = document.getElementById('selection-notice');
   const text = document.getElementById('selection-notice-text');
-  if (!omitted?.count) {
+  if (!omitted?.count && !omitted?.unavailable) {
     text.textContent = '';
     notice.hidden = true;
     return;
   }
   const queued = accepted === 0 ? 'No se añadió ningún archivo a la cola.' :
     `${accepted} ${accepted === 1 ? 'archivo' : 'archivos'} en cola.`;
-  const rest = omitted.count - omitted.names.length;
-  const skipped = omitted.count === 1 ? 'Se omitió 1 archivo' : `Se omitieron ${omitted.count} archivos`;
-  text.textContent = `${queued} ${skipped} por su extensión: ${omitted.names.join(', ')}${rest ? ` y ${rest} más` : ''}.` +
-    (omitted.hasZip ? ' Para incluir el contenido de un ZIP, descomprímelo y arrastra la carpeta resultante.' : '');
+  const messages = [queued];
+  if (omitted.unavailable) {
+    messages.push(`No se pudo acceder a ${omitted.unavailable} elemento(s) o verificar su ruta. Comprueba la conexión y los permisos.`);
+  }
+  if (omitted.count) {
+    const rest = omitted.count - omitted.names.length;
+    const skipped = omitted.count === 1 ? 'Se omitió 1 archivo' : `Se omitieron ${omitted.count} archivos`;
+    messages.push(`${skipped} por su extensión: ${omitted.names.join(', ')}${rest ? ` y ${rest} más` : ''}.`);
+    if (omitted.hasZip) messages.push('Para incluir el contenido de un ZIP, descomprímelo y arrastra la carpeta resultante.');
+  }
+  text.textContent = messages.join(' ');
   notice.hidden = false;
 }
 
@@ -3277,7 +3284,7 @@ async function scheduleUploadFlow(parentFolderName, selection = null, sourceMode
   const { tickets: filePaths, omitted } = selection;
   if (!filePaths.length) {
     renderSelectionNotice(0, omitted);
-    if (!omitted.count) showStatus('No se detectaron archivos válidos en la selección (carpeta o archivos).', 'error');
+    if (!omitted.count && !omitted.unavailable) showStatus('No se detectaron archivos válidos en la selección (carpeta o archivos).', 'error');
     return;
   }
 

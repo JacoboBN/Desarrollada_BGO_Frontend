@@ -47,4 +47,64 @@ test('un aviso por selección, sin bloquear la cola ni abrir otro selector', asy
   assert.deepEqual(processed, ['ticket.pdf','otro.pdf']);
   assert.equal(notice.hidden,true);
   assert.equal(text.textContent,'');
+  await context.scheduleUploadFlow('Documentos', {tickets:[], omitted:{count:0,unavailable:1}});
+  assert.equal(notice.hidden,false);
+  assert.match(text.textContent,/No se pudo acceder.*permisos/);
+  assert.doesNotMatch(text.textContent,/extensión/);
+  await context.scheduleUploadFlow('Documentos', {tickets:[], omitted:{...omitted,unavailable:2}});
+  assert.match(text.textContent,/acceder.*extensión.*archivo.ZIP/);
+});
+
+test('Windows: la unidad solo puede traducir su raíz y se conserva la UNC verificada', {skip:process.platform!=='win32'}, async t=>{
+  const root='\\\\server\\share\\base', pdf='Y:\\doc admin\\ok.pdf', target=root+pdf.slice(2);
+  const routes=new Map([['Y:\\',root],[pdf,target],[target,target]]);
+  const files=new Map();
+  const a=createAuthority(files);
+  const opened=[];
+  t.mock.method(fs,'realpath',async p=>{
+    if (!routes.has(p)) throw Object.assign(Error('offline'),{code:'ENOENT'});
+    return routes.get(p);
+  });
+  t.mock.method(fs,'lstat',async p=>({
+    isFile:()=>p!=='Y:\\' && p!==root+'\\doc admin',
+    isDirectory:()=>p==='Y:\\'||p===root+'\\doc admin',
+    isSymbolicLink:()=>p==='Y:\\link.pdf'
+  }));
+  t.mock.method(fs,'readdir',async p=>p===root?['doc admin']:['ok.pdf']);
+  t.mock.method(fs,'open',async p=>{
+    opened.push(p);
+    return {stat:async()=>({isFile:()=>true,size:3}),createReadStream:()=>[Buffer.from('abc')],close:async()=>{}};
+  });
+  routes.set(root+'\\doc admin',root+'\\doc admin');
+  for (const [p,folders] of [[pdf,false],[pdf,true],['Y:\\',true]]) {
+    const result=await a.issue('s',[p],folders);
+    assert.equal(result.tickets.length,1);
+    assert.equal(a.bind('s','q'+opened.length,result.tickets[0]).path,target);
+  }
+  assert.deepEqual(opened,[target,target,target]);
+  for(const other of ['\\\\other\\share\\base\\ok.pdf',root+'2\\doc admin\\ok.pdf',root+'\\redirect\\ok.pdf','C:\\ok.pdf']){
+    routes.set(pdf,other);
+    const r=await a.issue('s',[pdf]);
+    assert.equal(r.tickets.length,0);
+    assert.equal(r.omitted.unavailable,1);
+  }
+  routes.set(pdf,target);
+  assert.equal(await a.available({path:pdf}),false);
+  assert.equal(opened.length,3);
+  routes.delete('Y:\\');
+  const denied=await a.issue('s',[pdf,'Y:\\link.pdf']);
+  assert.equal(denied.omitted.unavailable,2);
+  assert.equal(opened.length,3);
+});
+
+test('los fallos de acceso y lectura no son extensiones y no ocultan un cambio de sesión',async t=>{
+  const p=path.resolve('privado.pdf');
+  const a=createAuthority({});
+  t.mock.method(fs,'lstat',async()=>({isSymbolicLink:()=>false,isFile:()=>true}));
+  t.mock.method(fs,'realpath',async file=>file);
+  const open=t.mock.method(fs,'open',async()=>{throw Object.assign(Error(p),{code:'EACCES'});});
+  const r=await a.issue('s',[p]);
+  assert.deepEqual(r,{tickets:[],omitted:{count:0,names:[],hasZip:false,unavailable:1}});
+  open.mock.mockImplementation(async()=>({stat:async()=>({isFile:()=>true,size:1}),createReadStream:()=>[Buffer.from('x')],close:async()=>{}}));
+  await assert.rejects(a.issue('s',[p],false,()=>{throw Error('sesión');}),/sesión/);
 });
